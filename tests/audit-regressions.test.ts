@@ -75,18 +75,24 @@ beforeAll(async () => {
 }, 60000);
 
 describe("installed bin via symlink (audit: bin was a silent no-op)", () => {
-  it("--version and --help produce output and exit 0 through the symlink", async () => {
-    const version = await run(binLink, ["--version"]);
-    expect(version.code).toBe(0);
-    expect(version.stdout).toContain("0.1.0");
-    const help = await run(binLink, ["--help"]);
-    expect(help.code).toBe(0);
-    expect(help.stdout).toContain("check");
-    // Also via `node <symlink>`, where argv[1] is the symlink path.
-    const viaNode = await run(node, [binLink, "--version"]);
-    expect(viaNode.code).toBe(0);
-    expect(viaNode.stdout).toContain("0.1.0");
-  }, 30000);
+  // Windows: npm bins are .cmd shims and file symlinks need privilege;
+  // the entry-point logic is covered platform-independently via main().
+  it.skipIf(process.platform === "win32")(
+    "--version and --help produce output and exit 0 through the symlink",
+    async () => {
+      const version = await run(binLink, ["--version"]);
+      expect(version.code).toBe(0);
+      expect(version.stdout).toContain("0.1.0");
+      const help = await run(binLink, ["--help"]);
+      expect(help.code).toBe(0);
+      expect(help.stdout).toContain("check");
+      // Also via `node <symlink>`, where argv[1] is the symlink path.
+      const viaNode = await run(node, [binLink, "--version"]);
+      expect(viaNode.code).toBe(0);
+      expect(viaNode.stdout).toContain("0.1.0");
+    },
+    30000,
+  );
   it("isEntryPoint is false for other files and unknown paths", () => {
     expect(isEntryPoint(path.join(repoRoot, "src", "index.ts"))).toBe(false);
     expect(isEntryPoint("/definitely/not/here.js")).toBe(false);
@@ -95,21 +101,27 @@ describe("installed bin via symlink (audit: bin was a silent no-op)", () => {
 });
 
 describe("Commander usage errors exit 2 (audit: they exited 1)", () => {
-  it("bin: unknown option, unknown command, missing argument, missing option value, no args", async () => {
-    for (const args of [
-      ["--bogus"],
-      ["bogus-command"],
-      ["explain"],
-      ["check", "--config"],
-      ["check", "--bogus"],
-      ["check", "extra-positional"],
-      [],
-    ]) {
-      const r = await run(binLink, args);
-      expect(r.code, `args: ${args.join(" ") || "(none)"}`).toBe(2);
-      expect(r.stderr.length).toBeGreaterThan(0);
-    }
-  }, 30000);
+  // Windows: npm bins are .cmd shims and file symlinks need privilege;
+  // the entry-point logic is covered platform-independently via main().
+  it.skipIf(process.platform === "win32")(
+    "bin: unknown option, unknown command, missing argument, missing option value, no args",
+    async () => {
+      for (const args of [
+        ["--bogus"],
+        ["bogus-command"],
+        ["explain"],
+        ["check", "--config"],
+        ["check", "--bogus"],
+        ["check", "extra-positional"],
+        [],
+      ]) {
+        const r = await run(binLink, args);
+        expect(r.code, `args: ${args.join(" ") || "(none)"}`).toBe(2);
+        expect(r.stderr.length).toBeGreaterThan(0);
+      }
+    },
+    30000,
+  );
   it("main(): help/version exit 0, usage errors exit 2", async () => {
     const silence = async (fn: () => Promise<number>): Promise<number> => {
       const out = process.stdout.write.bind(process.stdout);
@@ -239,6 +251,22 @@ describe("SSRF: isPrivateHost completeness (audit: metadata/mapped/localhost byp
         },
       }),
     ).resolves.toMatchObject({ ok: false, reason: "dns-failed" });
+    // Fail closed (ChatGPT audit): empty or malformed DNS answers are
+    // rejections, never "safe by default".
+    await expect(
+      validateHttpDestination(url, { resolveHost: async () => [] }),
+    ).resolves.toMatchObject({ ok: false, reason: "dns-failed" });
+    await expect(
+      validateHttpDestination(url, { resolveHost: async () => ["not-an-ip"] }),
+    ).resolves.toMatchObject({ ok: false, reason: "dns-failed" });
+    await expect(
+      validateHttpDestination(url, {
+        resolveHost: async () => ["93.184.216.34", "999.999.999.999"],
+      }),
+    ).resolves.toMatchObject({ ok: false, reason: "dns-failed" });
+    await expect(
+      validateHttpDestination(url, { resolveHost: async () => ["::ffff:127.0.0.1"] }),
+    ).resolves.toMatchObject({ ok: false, reason: "private-dns" });
     // allowLocal and public IP literals never resolve.
     let calls = 0;
     const counting = async () => {
@@ -339,14 +367,20 @@ describe("clean JSON stdout (audit: SDK warning contaminated --format json)", ()
     ).toBe(true);
     expect(exitCodeFor(r)).toBe(0);
   });
-  it("bin --format json stdout parses as JSON for a no-tools server", async () => {
-    const { dir, file } = await tmpConfig(stdioConfig("no-tools"));
-    const r = await run(binLink, ["check", "--config", file, "--format", "json"], dir);
-    expect(r.code).toBe(0);
-    const parsed = JSON.parse(r.stdout) as { tool: string; findings: unknown[] };
-    expect(parsed.tool).toBe("mcp-wiring");
-    expect(parsed.findings).toEqual([]);
-  }, 30000);
+  // Windows: npm bins are .cmd shims and file symlinks need privilege;
+  // the entry-point logic is covered platform-independently via main().
+  it.skipIf(process.platform === "win32")(
+    "bin --format json stdout parses as JSON for a no-tools server",
+    async () => {
+      const { dir, file } = await tmpConfig(stdioConfig("no-tools"));
+      const r = await run(binLink, ["check", "--config", file, "--format", "json"], dir);
+      expect(r.code).toBe(0);
+      const parsed = JSON.parse(r.stdout) as { tool: string; findings: unknown[] };
+      expect(parsed.tool).toBe("mcp-wiring");
+      expect(parsed.findings).toEqual([]);
+    },
+    30000,
+  );
 });
 
 describe("cleanup (audit: grandchild survived, timeout stretched ~4s)", () => {

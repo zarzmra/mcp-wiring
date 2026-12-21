@@ -23,7 +23,10 @@
   names `localhost`, `*.localhost`, `*.local`, `*.internal`. Ordinary
   hostnames are not classified by name prefix. This is not a port scanner.
 - Hostnames are also resolved before connecting and blocked if any returned
-  address is private. Known limit (TOCTOU): the HTTP fetch re-resolves the
+  address is private. The check fails closed: an empty DNS answer, an answer
+  that is not a valid IP address, or a resolution error all block the probe.
+  `--allow-local` disables this private-destination protection entirely; only
+  pass it for destinations you control. Known limit (TOCTOU): the HTTP fetch re-resolves the
   name, so a hostile authoritative DNS server answering with a zero TTL
   could rebind between the check and the connection. Pinning the checked IP
   is not done because it would break TLS SNI/certificate validation and

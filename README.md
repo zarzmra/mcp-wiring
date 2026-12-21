@@ -103,8 +103,11 @@ TOCTOU limit. See `docs/SECURITY.md`.
 
 ## Supported environments
 
-Node.js 24+ on Linux (verified). macOS/Windows use the same code paths
-(PATH/PATHEXT handling included) but were not verified on real machines yet.
+Node.js 24+. CI runs the full suite on Linux, macOS, and Windows; until that
+CI has run green, only Linux is verified on a real machine. `--allow-local`
+disables the private-destination protection entirely — only use it for
+destinations you control. mcp-wiring is not a sandbox against a malicious
+configuration (see the DNS TOCTOU limit in `docs/SECURITY.md`).
 
 ## Limitations
 

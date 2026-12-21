@@ -677,6 +677,12 @@ export async function validateHttpDestination(
   } catch {
     return { ok: false, reason: "dns-failed", detail: hostname };
   }
+  // Fail closed: an empty answer, or any answer that is not a valid IP
+  // literal, cannot be validated as public and must not be treated as safe.
+  if (addresses.length === 0)
+    return { ok: false, reason: "dns-failed", detail: `${hostname} -> (no addresses)` };
+  const invalid = addresses.find((a) => !isIP(a));
+  if (invalid) return { ok: false, reason: "dns-failed", detail: `${hostname} -> ${invalid}` };
   const bad = addresses.find((a) => isPrivateHost(a));
   if (bad) return { ok: false, reason: "private-dns", detail: `${hostname} -> ${bad}` };
   return { ok: true };

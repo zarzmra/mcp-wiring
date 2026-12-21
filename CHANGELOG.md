@@ -15,6 +15,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Independent audit close-out: DNS destination check now fails closed on
+  empty or malformed DNS answers; CI matrix covers Linux/macOS/Windows with
+  least-privilege permissions; coverage thresholds enforced (branches ≥ 80%).
 - Adversarial audit fixes before first publication: the installed bin now
   runs through the npm/pnpm symlink instead of exiting 0 silently; Commander
   usage errors exit 2; `prepack` builds `dist/` and the scoped package
