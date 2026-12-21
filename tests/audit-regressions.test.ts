@@ -96,14 +96,14 @@ describe("installed bin via symlink (audit: bin was a silent no-op)", () => {
     async () => {
       const version = await run(binLink, ["--version"]);
       expect(version.code).toBe(0);
-      expect(version.stdout).toContain("0.1.0");
+      expect(version.stdout).toContain("0.1.1");
       const help = await run(binLink, ["--help"]);
       expect(help.code).toBe(0);
       expect(help.stdout).toContain("check");
       // Also via `node <symlink>`, where argv[1] is the symlink path.
       const viaNode = await run(node, [binLink, "--version"]);
       expect(viaNode.code).toBe(0);
-      expect(viaNode.stdout).toContain("0.1.0");
+      expect(viaNode.stdout).toContain("0.1.1");
     },
     30000,
   );
