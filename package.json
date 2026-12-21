@@ -1,6 +1,6 @@
 {
   "name": "@zarzmra/mcp-wiring",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Diagnose MCP server configuration, startup, and protocol connectivity issues from your terminal.",
   "license": "MIT",
   "author": "zarzmra",
