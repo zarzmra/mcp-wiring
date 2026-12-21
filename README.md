@@ -30,15 +30,22 @@ stable diagnostic codes with a suggested fix.
 
 ## Installation
 
-Requires Node.js 24+ and pnpm.
+Requires Node.js 24+.
+
+The npm package is not published yet. After its first public release, install the CLI globally:
 
 ```sh
-pnpm install
+npm install --global @zarzmra/mcp-wiring
+mcp-wiring --help
+```
+
+To run from a source checkout instead:
+
+```sh
+pnpm install --frozen-lockfile
 pnpm build
 node dist/cli.js --help
 ```
-
-Not yet published to npm.
 
 ## Quick start
 
@@ -103,11 +110,12 @@ TOCTOU limit. See `docs/SECURITY.md`.
 
 ## Supported environments
 
-Node.js 24+. CI runs the full suite on Linux, macOS, and Windows; until that
-CI has run green, only Linux is verified on a real machine. `--allow-local`
-disables the private-destination protection entirely — only use it for
-destinations you control. mcp-wiring is not a sandbox against a malicious
-configuration (see the DNS TOCTOU limit in `docs/SECURITY.md`).
+Node.js 24+. The current GitHub Actions matrix has passed on Ubuntu, macOS,
+and Windows with Node.js 24; each job runs the frozen-lockfile install, full
+check, and coverage suite. `--allow-local` disables the private-destination
+protection entirely — only use it for destinations you control. mcp-wiring
+is not a sandbox against a malicious configuration (see the DNS TOCTOU limit
+in `docs/SECURITY.md`).
 
 ## Limitations
 
