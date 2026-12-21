@@ -56,6 +56,14 @@ jobs:
           out="$(npx --no-install "$BIN" --version)"
           if [ "$out" != "$VERSION" ]; then echo "--version printed '$out', expected '$VERSION'"; exit 1; fi
           echo "ok: $BIN --version = $out"
+          # Exercise the exact npx package-spec form documented for users,
+          # installing the packed tarball into npx's isolated cache.
+          isolated_out="$(npx --yes --package "$PKG_DIR/$TARBALL" "$BIN" --version)"
+          if [ "$isolated_out" != "$VERSION" ]; then
+            echo "isolated npx printed '$isolated_out', expected '$VERSION'"
+            exit 1
+          fi
+          echo "ok: npx --package <tarball> $BIN --version = $isolated_out"
           expect_exit 0 npx --no-install "$BIN" --help
           expect_exit 2 npx --no-install "$BIN" definitely-not-a-command
           expect_exit 2 npx --no-install "$BIN" --definitely-not-an-option
