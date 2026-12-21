@@ -57,17 +57,15 @@ function run(cmd: string, args: string[], cwd?: string): Promise<RunResult> {
 }
 
 let binLink = "";
-let distCli = "";
+let binEntry = "";
 /**
- * Invoke the built CLI the way the platform installs it: through the bin
- * symlink on POSIX; on Windows npm installs a .cmd shim and file symlinks
- * need privilege, so run dist/cli.js with Node (argv[1] is still cli.js,
- * which is what the entry-point check keys on). The symlink-specific
- * no-op regression stays covered by the POSIX-only tests below.
+ * Invoke the package's explicit npm wrapper. On Windows, execute the
+ * wrapper with Node because creating a .cmd shim is npm's responsibility
+ * and the POSIX symlink test is not portable there.
  */
 function runBin(args: string[], cwd?: string): Promise<RunResult> {
   return process.platform === "win32"
-    ? run(node, [distCli, ...args], cwd)
+    ? run(node, [binEntry, ...args], cwd)
     : run(binLink, args, cwd);
 }
 beforeAll(async () => {
@@ -81,12 +79,12 @@ beforeAll(async () => {
       (err) => (err ? reject(err) : resolve()),
     );
   });
-  distCli = path.join(repoRoot, "dist", "cli.js");
-  await chmod(distCli, 0o755);
+  binEntry = path.join(repoRoot, "bin", "mcp-wiring.js");
+  await chmod(binEntry, 0o755);
   if (process.platform !== "win32") {
     const dir = await mkdtemp(path.join(tmpdir(), "mcp-wiring-bin-"));
     binLink = path.join(dir, "mcp-wiring");
-    await symlink(distCli, binLink);
+    await symlink(binEntry, binLink);
   }
 }, 60000);
 
@@ -178,7 +176,7 @@ describe("packaging (audit: no prepack, scoped without public access)", () => {
     };
     expect(pkg.scripts["prepack"]).toContain("tsc");
     expect(pkg.publishConfig?.access).toBe("public");
-    expect(pkg.bin["mcp-wiring"]).toBe("dist/cli.js");
+    expect(pkg.bin["mcp-wiring"]).toBe("bin/mcp-wiring.js");
   });
   it("npm pack --dry-run tarball contains dist/cli.js and no tests", async () => {
     // `npm` is npm.cmd on Windows and cannot spawn without a shell; run
@@ -197,6 +195,7 @@ describe("packaging (audit: no prepack, scoped without public access)", () => {
     expect(r.code).toBe(0);
     const parsed = JSON.parse(r.stdout) as { files: { path: string }[] }[];
     const files = (parsed[0]?.files ?? []).map((f) => f.path);
+    expect(files).toContain("bin/mcp-wiring.js");
     expect(files).toContain("dist/cli.js");
     expect(files).toContain("dist/index.js");
     expect(files.some((f) => f.startsWith("tests/"))).toBe(false);
