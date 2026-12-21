@@ -1,5 +1,23 @@
 # Security model
 
+- **An MCP configuration can run programs.** Probing a stdio server starts the
+  `command` in the configuration with its `args`. An auto-discovered
+  configuration (no `--config`) is never started or contacted unless
+  `--connect` is passed; the output then says that connectivity was not
+  verified and how to authorize the probe. An explicit `--config <path>` is
+  the user's own choice and is probed unless `--no-connect` is passed.
+  `--no-connect` never starts or contacts anything. Read an untrusted
+  project's configuration before probing it.
+- Untrusted text (server stderr, SDK/HTTP error messages, configuration
+  strings) is sanitized before it reaches terminal or JSON output: complete
+  ESC sequences (CSI, OSC including title changes, DCS/APC/PM/SOS, two-byte
+  escapes) and every remaining C0 control except tab and newline, carriage
+  return, DEL and C1 control (U+0080-U+009F, including 8-bit CSI/OSC) are
+  removed. Sanitizing happens before secret redaction, so a secret split by
+  control sequences is still matched.
+- Remote HTTP error bodies are not included in MCP009 (only the HTTP status)
+  unless `--verbose` is passed; with `--verbose` the body is sanitized and
+  redacted and capped at 200 characters.
 - No `shell: true`; stdio servers spawn with separated arguments.
 - Only `initialize` and `tools/list` are sent (and `tools/list` only when
   the server advertises the tools capability). Tools are never executed.

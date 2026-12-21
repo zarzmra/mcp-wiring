@@ -39,39 +39,65 @@ npm install --global @zarzmra/mcp-wiring
 mcp-wiring --help
 ```
 
-To run from a source checkout instead:
+Or run it once without installing:
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm build
-node dist/cli.js --help
+npx @zarzmra/mcp-wiring check --no-connect
 ```
 
 ## Quick start
 
 ```sh
-node dist/cli.js check
-node dist/cli.js check --config ./.mcp.json
-node dist/cli.js check --format json
-node dist/cli.js check --strict --timeout 5000
-node dist/cli.js check --no-connect   # validate configuration only
-node dist/cli.js explain MCP005
+mcp-wiring check --no-connect          # static checks only; never starts anything
+mcp-wiring check --config ./.mcp.json  # explicit file: validates and probes its servers
+mcp-wiring check --connect             # auto-discovered file: probe only when you say so
+mcp-wiring check --format json
+mcp-wiring check --strict --timeout 5000
+mcp-wiring explain MCP005
 ```
+
+> **An MCP configuration can run programs on your machine.** Probing a stdio
+> server starts the `command` written in the configuration file, with its
+> arguments. When `mcp-wiring check` finds the configuration by itself (no
+> `--config`), it starts or contacts nothing unless you pass `--connect`, and
+> says so in its output. In a project you do not trust, use `--no-connect`
+> and read the file before probing it.
 
 ## Usage
 
 `check` options: `--config <path>`, `--format terminal|json`, `--strict`
-(warnings become errors), `--timeout <ms>`, `--allow-local`, `--no-connect`.
+(warnings become errors), `--timeout <ms>`, `--allow-local`, `--connect`,
+`--no-connect`, `--verbose` (include the sanitized, redacted body of a remote
+HTTP error in MCP009; by default only the HTTP status is shown).
+
+When servers are probed:
+
+| How the configuration was found | Default         | `--connect` | `--no-connect` |
+| ------------------------------- | --------------- | ----------- | -------------- |
+| `--config <path>`               | probed          | probed      | not started    |
+| auto-discovered                 | **not started** | probed      | not started    |
+
+The result always says whether connectivity was verified: the terminal
+summary prints `Connectivity verified for all N enabled server(s)` or
+`Connectivity NOT verified for X of N`, and the JSON carries `connection`
+(`authorized`, `not-authorized`, `disabled`), `summary.connectivity` and
+`notes`.
 
 Exit codes: `0` no errors, `1` diagnostic errors found, `2` invalid CLI usage.
+A server that was not probed (not authorized, `--no-connect`, a blocked
+private destination with MCP011, or SSE with MCP012) does not fail the run on
+its own: those are warnings, and connectivity is reported as not verified.
+Use `--strict` to make any warning fail with exit `1`.
 
 ## Examples
 
 `examples/valid-config.json` probes `examples/local-mcp-server.mjs`, a local
-server with no network or package downloads; run it from the repository root:
+server with no network or package downloads; run it from a checkout of this
+repository (`pnpm install --frozen-lockfile && pnpm build`):
 
 ```sh
-node dist/cli.js check --config examples/valid-config.json
+mcp-wiring check --config examples/valid-config.json
+# or, without installing: node dist/cli.js check --config examples/valid-config.json
 ```
 
 See also `examples/invalid-json.json` and `examples/missing-command.json`.
@@ -94,6 +120,7 @@ Result
   5 checks passed
   0 issue(s) found
   0 checks skipped
+  Connectivity verified for all 1 enabled server(s)
 ```
 
 ## Configuration
@@ -103,9 +130,14 @@ codes in `docs/DIAGNOSTICS.md`.
 
 ## Security
 
-Servers are started with argument arrays, never through a shell. Environment
-values and headers are never printed; stderr, error messages, and both
-output formats are redacted. The DNS destination check has a documented
+Servers are started with argument arrays, never through a shell, and an
+auto-discovered configuration is never started without `--connect`.
+Environment values and headers are never printed; stderr, error messages, and
+both output formats are redacted. Terminal control sequences (ANSI/CSI, OSC
+title changes, BEL, C0/C1 controls) in anything a server or configuration
+sends are removed before output, so a server cannot clear the screen, retitle
+the terminal or fake `[PASS]` lines. Remote HTTP error bodies are not shown
+unless `--verbose`. The DNS destination check has a documented
 TOCTOU limit. See `docs/SECURITY.md`.
 
 ## Supported environments
@@ -126,6 +158,16 @@ in `docs/SECURITY.md`).
   inspection use MCP Inspector.
 
 ## Development
+
+To run from a source checkout:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+node dist/cli.js --help
+```
+
+Checks:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -150,6 +192,5 @@ MIT, Copyright (c) 2026 zarzmra.
 
 ## Other zarzmra developer tools
 
-- [mcp-wiring](https://github.com/zarzmra/mcp-wiring) — diagnose, validate and troubleshoot Model Context Protocol server configurations.
 - [permission-surface](https://github.com/zarzmra/permission-surface) — audit local AI-agent permissions, configuration risks and exposed secrets.
 - [touched-tests](https://github.com/zarzmra/touched-tests) — run the tests affected by your Git changes.

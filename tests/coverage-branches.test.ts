@@ -690,7 +690,13 @@ describe("checkConfig static validation branches", () => {
     const r = await checkConfig({ cwd: dir, configPath: file, connect: false });
     expect(r.servers).toEqual(["off", "stdio", "priv", "broken"]);
     expect(r.findings.map((f) => f.code)).toEqual(["MCP004", "MCP011"]);
-    expect(r.summary).toEqual({ passed: 5, failed: 1, skipped: 7 });
+    expect(r.summary).toEqual({
+      passed: 5,
+      failed: 1,
+      skipped: 7,
+      // 3 enabled servers (one is disabled); --no-connect probes none of them.
+      connectivity: { verified: 0, notVerified: 3 },
+    });
     expect(exitCodeFor(r)).toBe(1);
   });
 

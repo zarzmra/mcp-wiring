@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- Terminal control sequences (CSI/ANSI colors and screen clears, OSC title
+  changes and hyperlinks, BEL, C0 and C1 controls, carriage return) in server
+  stderr, error messages and configuration strings are removed before output
+  (`sanitizeControl()`, applied by `redact()` and `redactSecrets()`).
+- `check` no longer starts or contacts the servers of an auto-discovered
+  configuration unless `--connect` is passed (`connect: true` in the API).
+  An explicit `--config` is probed as before; `--no-connect` is unchanged.
+- MCP009 no longer echoes the remote HTTP error body; `--verbose` restores it,
+  sanitized and redacted.
+
+### Added
+
+- `--connect` and `--verbose` options.
+- `CheckResult.connection`, `CheckResult.notes` and
+  `CheckResult.summary.connectivity`; the terminal summary says whether
+  connectivity was verified.
+
 ### Fixed
 
 - Windows CI: tests no longer spawn `npm` (npm.cmd) or the bin symlink;

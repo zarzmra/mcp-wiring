@@ -17,12 +17,24 @@ export function createProgram(): Command {
     .description(
       "Check an MCP configuration file and probe each enabled server (initialize + tools/list only).",
     )
+    .addHelpText(
+      "after",
+      `
+Probing a stdio server STARTS the command written in the configuration file.
+An auto-discovered configuration (no --config) is never started or contacted
+unless you pass --connect. On projects you do not trust, use --no-connect.`,
+    )
     .option("--config <path>", "path to the MCP configuration file")
     .option("--format <format>", "output format: terminal or json", "terminal")
     .option("--strict", "treat warnings as errors")
     .option("--timeout <ms>", "per-server timeout in milliseconds", "10000")
     .option("--allow-local", "allow probing private/local HTTP destinations")
+    .option(
+      "--connect",
+      "start/contact the configured servers even when the configuration was auto-discovered",
+    )
     .option("--no-connect", "only validate configuration, do not start or connect to servers")
+    .option("--verbose", "include the (sanitized, redacted) remote HTTP error body in MCP009")
     .action(
       async (opts: {
         config?: string;
@@ -30,7 +42,8 @@ export function createProgram(): Command {
         strict?: boolean;
         timeout: string;
         allowLocal?: boolean;
-        connect: boolean;
+        connect?: boolean;
+        verbose?: boolean;
       }) => {
         if (opts.format !== "terminal" && opts.format !== "json") {
           console.error(`Invalid --format "${opts.format}". Use terminal or json.`);
@@ -48,7 +61,8 @@ export function createProgram(): Command {
           timeoutMs,
           strict: opts.strict ?? false,
           allowLocal: opts.allowLocal ?? false,
-          connect: opts.connect,
+          ...(opts.connect !== undefined ? { connect: opts.connect } : {}),
+          verbose: opts.verbose ?? false,
         });
         if (opts.format === "json") console.log(JSON.stringify(result, null, 2));
         else

@@ -156,7 +156,25 @@ export interface CheckResult {
   configFile: string;
   format: string;
   servers: string[];
-  summary: { passed: number; failed: number; skipped: number };
+  summary: {
+    passed: number;
+    failed: number;
+    skipped: number;
+    /**
+     * Enabled servers whose MCP initialization actually succeeded, versus
+     * enabled servers that were not reached (blocked, not authorized, SSE,
+     * --no-connect, static errors or a failed probe).
+     */
+    connectivity: { verified: number; notVerified: number };
+  };
+  /**
+   * Whether servers could be started/contacted: "authorized" (explicit
+   * --config or --connect), "not-authorized" (auto-discovered configuration
+   * without --connect: nothing was started) or "disabled" (--no-connect).
+   */
+  connection: "authorized" | "not-authorized" | "disabled";
+  /** Plain-language notes about what was not verified. */
+  notes: string[];
   checks: CheckLine[];
   findings: Finding[];
 }
@@ -166,7 +184,15 @@ export interface CheckOptions {
   timeoutMs?: number;
   strict?: boolean;
   allowLocal?: boolean;
+  /**
+   * true: start/contact servers. false: never (static checks only).
+   * Omitted: servers are started only when configPath was given explicitly;
+   * an auto-discovered configuration is never executed without connect: true,
+   * because starting a stdio server runs the command written in that file.
+   */
   connect?: boolean;
+  /** Include the (sanitized, redacted) remote HTTP error body in MCP009. */
+  verbose?: boolean;
   env?: Record<string, string | undefined>;
   /**
    * Resolver used for the DNS private-address check before probing an HTTP
@@ -192,6 +218,37 @@ export function explain(code: string): DiagnosticInfo | undefined {
 const SENSITIVE_KEY =
   "(?:api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|passwd|credentials?|authorization|cookie|session(?:[_-]?id)?)";
 /**
+ * Neutralize terminal control sequences in untrusted text (server stderr,
+ * remote error bodies, configuration strings) so it cannot clear the screen,
+ * set the terminal title, recolor output or fake result lines. Complete
+ * ESC sequences (CSI, OSC, DCS/SOS/PM/APC, two-byte escapes) are removed
+ * first so their payload does not leak as text, then every remaining C0
+ * control (except tab and newline), DEL, and C1 control (U+0080-U+009F,
+ * including the 8-bit CSI U+009B and OSC U+009D) is dropped. A carriage
+ * return is dropped too: it can overwrite an earlier part of the line.
+ */
+export function sanitizeControl(text: string): string {
+  return (
+    text
+      // OSC / DCS / SOS / PM / APC, 7-bit or 8-bit introducer, terminated by
+      // BEL, ST (ESC \) or 8-bit ST; an unterminated one runs to the end.
+      .replace(
+        // eslint-disable-next-line no-control-regex -- matching control characters is the point
+        /(?:\x1b[\]PX^_]|[\u0090\u0098\u009d\u009e\u009f])[\s\S]*?(?:\x07|\x1b\\|\u009c|$)/g,
+        "",
+      )
+      // CSI, 7-bit (ESC [) or 8-bit (U+009B): parameters, intermediates, final byte.
+      // eslint-disable-next-line no-control-regex -- matching control characters is the point
+      .replace(/(?:\x1b\[|\u009b)[0-?]*[ -/]*[@-~]?/g, "")
+      // Any other escape: ESC plus optional intermediates and a final byte.
+      // eslint-disable-next-line no-control-regex -- matching control characters is the point
+      .replace(/\x1b[ -/]*[0-~]?/g, "")
+      // Remaining C0 controls except \t and \n, DEL, and C1 controls.
+      // eslint-disable-next-line no-control-regex -- matching control characters is the point
+      .replace(/[\x00-\x08\x0b-\x1f\x7f-\u009f]/g, "")
+  );
+}
+/**
  * Redact credential-shaped values from arbitrary text (server stderr, SDK
  * error messages, our own findings) before it reaches terminal or JSON.
  * Covers Authorization schemes, JWTs, URL userinfo, sensitive KEY=value /
@@ -200,7 +257,7 @@ const SENSITIVE_KEY =
  * are removed separately by redactSecrets().
  */
 export function redact(text: string): string {
-  return text
+  return sanitizeControl(text)
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/gi, "$1[REDACTED]@")
     .replace(/\b(Bearer|Basic|Digest|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
     .replace(/\b(response|nonce|cnonce)\s*=\s*("[^"]*"|'[^']*'|[^\s"',}]+)/gi, "$1=[REDACTED]")
@@ -222,7 +279,9 @@ export function redact(text: string): string {
 }
 /** Remove exact occurrences of known secret values, then apply redact(). */
 export function redactSecrets(text: string, secrets: Iterable<string>): string {
-  let out = text;
+  // Sanitize first: a secret split by control sequences ("sec\x1b[0mret")
+  // must still match the exact value once the sequences are removed.
+  let out = sanitizeControl(text);
   for (const secret of secrets) {
     if (secret.length >= 4) out = out.split(secret).join("[REDACTED]");
   }
@@ -833,6 +892,7 @@ async function probeServer(
     env: Record<string, string | undefined>;
     cwd: string;
     secrets: Set<string>;
+    verbose: boolean;
     resolveHost?: (hostname: string) => Promise<string[]>;
   },
   checks: CheckLine[],
@@ -900,8 +960,16 @@ async function probeServer(
       probeFailed = true;
       const isTimeout = err instanceof Error && err.message === "__timeout__";
       const status = httpStatusOf(err);
-      const stderrDetail = stderrTail.trim().split("\n").slice(-2).join(" ");
-      const errDetail = isTimeout || stderrDetail ? "" : err instanceof Error ? err.message : "";
+      const stderrDetail = sanitizeControl(stderrTail).trim().split("\n").slice(-2).join(" ");
+      // A remote server's error body is untrusted content (HTML pages,
+      // arbitrary text): only the HTTP status is reported unless --verbose.
+      const remote = server.transport !== "stdio";
+      const errDetail =
+        isTimeout || stderrDetail || (remote && !opts.verbose)
+          ? ""
+          : err instanceof Error
+            ? err.message
+            : "";
       const detail = redactSecrets(stderrDetail || errDetail, opts.secrets).slice(0, 200);
       findings.push(
         finding(
@@ -960,6 +1028,13 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
   const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
   const timeoutMs = options.timeoutMs ?? 10000;
+  const connection: CheckResult["connection"] =
+    options.connect === false
+      ? "disabled"
+      : options.connect === true || options.configPath
+        ? "authorized"
+        : "not-authorized";
+  const notes: string[] = [];
   const findings: Finding[] = [];
   const checks: CheckLine[] = [];
   let configPath = options.configPath ? path.resolve(cwd, options.configPath) : undefined;
@@ -981,6 +1056,13 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
   // scrubbed against them so JSON and terminal output cannot echo a secret
   // a server printed to stderr or embedded in an error.
   const secrets = new Set<string>();
+  let enabledServers = 0;
+  const verifiedServers = () =>
+    new Set(
+      checks
+        .filter((c) => c.label === "MCP initialization" && c.status === "pass" && c.server)
+        .map((c) => c.server),
+    ).size;
   const finish = (format: string, servers: string[]): CheckResult => {
     const clean = (s: string) => redactSecrets(s, secrets);
     return {
@@ -993,7 +1075,13 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
         passed: checks.filter((c) => c.status === "pass").length,
         failed: checks.filter((c) => c.status === "fail").length,
         skipped: checks.filter((c) => c.status === "skip").length,
+        connectivity: {
+          verified: verifiedServers(),
+          notVerified: Math.max(0, enabledServers - verifiedServers()),
+        },
       },
+      connection,
+      notes: notes.map(clean),
       checks: checks.map((c) => ({
         ...(c.server ? { server: clean(c.server) } : {}),
         label: clean(c.label),
@@ -1101,6 +1189,16 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
       }
     }
   }
+  enabledServers = parsed.servers.filter((s) => !s.disabled).length;
+  if (connection === "not-authorized" && enabledServers > 0) {
+    notes.push(
+      `Servers were not started or contacted: the configuration was discovered automatically (${display}). Starting a stdio server runs the command written in that file. Re-run with --connect, or pass --config explicitly, to probe them.`,
+    );
+  } else if (connection === "disabled" && enabledServers > 0) {
+    notes.push(
+      "Servers were not started or contacted (--no-connect): connectivity was not verified.",
+    );
+  }
   for (const server of parsed.servers) {
     if (server.disabled) {
       checks.push({ server: server.name, label: "Disabled in configuration", status: "skip" });
@@ -1187,7 +1285,7 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
       checks.push({ server: server.name, label: "Tools listed", status: "skip" });
       continue;
     }
-    if (!staticOk || destinationBlocked || options.connect === false) {
+    if (!staticOk || destinationBlocked || connection !== "authorized") {
       checks.push({ server: server.name, label: "MCP initialization", status: "skip" });
       checks.push({ server: server.name, label: "Tools listed", status: "skip" });
       continue;
@@ -1200,6 +1298,7 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
         env,
         cwd,
         secrets,
+        verbose: options.verbose ?? false,
         ...(options.resolveHost ? { resolveHost: options.resolveHost } : {}),
       },
       checks,
@@ -1246,6 +1345,18 @@ export function formatTerminal(result: CheckResult, color = false): string {
   lines.push(`  ${result.summary.passed} checks passed`);
   lines.push(`  ${result.findings.length} issue(s) found`);
   lines.push(`  ${result.summary.skipped} checks skipped`);
+  // Tolerate results built by older callers without the connectivity fields.
+  const { verified, notVerified } = result.summary.connectivity ?? { verified: 0, notVerified: 0 };
+  if (verified + notVerified > 0)
+    lines.push(
+      notVerified === 0
+        ? `  Connectivity verified for all ${verified} enabled server(s)`
+        : `  Connectivity NOT verified for ${notVerified} of ${verified + notVerified} enabled server(s)`,
+    );
+  for (const note of result.notes ?? []) {
+    lines.push("");
+    lines.push(`Note: ${redact(note)}`);
+  }
   for (const f of result.findings) {
     lines.push("");
     lines.push(`${f.code}  ${(DIAGNOSTICS[f.code] as DiagnosticInfo).title}`);
