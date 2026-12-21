@@ -32,8 +32,8 @@ Node.js 24 or newer.
 
 ## Run without installing
 
-The package is distributed through npm. Once published, run it directly with
-`npx`; no global installation is required:
+The package is published on npm. Run it directly with `npx`; no global
+installation or project dependency is required:
 
 ```sh
 npx --yes @zarzmra/mcp-wiring check --no-connect
@@ -42,17 +42,13 @@ npx --yes @zarzmra/mcp-wiring check --format json
 npx --yes @zarzmra/mcp-wiring explain MCP005
 ```
 
-`npx` downloads the package into npm's cache and executes it. You do not need
-to install `mcp-wiring` globally or add it to a project's dependencies.
+`npx` downloads the published package into npm's cache and executes its
+`mcp-wiring` command. The npm executable is a small wrapper that explicitly
+calls the CLI entry point, so execution does not depend on resolving npm's
+platform-specific shim back to the compiled file.
 
-**Publication status:** the first npm release has not yet been published. Until
-then, run the CLI from a source checkout:
-
-```sh
-pnpm install --frozen-lockfile
-pnpm build
-node dist/cli.js check --no-connect
-```
+Published package: [@zarzmra/mcp-wiring](https://www.npmjs.com/package/@zarzmra/mcp-wiring)
+(version `0.1.0`).
 
 ## Quick start
 
@@ -189,8 +185,8 @@ pnpm coverage
 ## Testing
 
 Vitest suite with a controlled local fake MCP server (ok / hang / fail-init /
-fail-tools / no-tools / leak / spawn-hang modes), a symlink bin test, and
-audit regression tests. No external servers are contacted; DNS checks use an
+fail-tools / no-tools / leak / spawn-hang modes), an installed-bin wrapper
+test, and audit regression tests. No external servers are contacted; DNS checks use an
 injected resolver.
 
 ## Contributing
