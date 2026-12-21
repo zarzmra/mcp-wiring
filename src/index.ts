@@ -4,8 +4,8 @@ import path from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
 
-/** Provisional internal name. Final product name is pending owner decision. */
-export const TOOL_NAME = "mcp-doctor";
+/** Product name approved by the owner on 2026-12-21. */
+export const TOOL_NAME = "mcp-wiring";
 export const VERSION = "0.1.0";
 
 export type Severity = "error" | "warning";
@@ -703,7 +703,7 @@ export function exitCodeFor(result: CheckResult, strict = false): number {
 export function formatTerminal(result: CheckResult, color = false): string {
   const paint = (code: string, s: string): string => (color ? `\x1b[${code}m${s}\x1b[0m` : s);
   const lines: string[] = [];
-  lines.push(paint("1", "MCP Doctor (provisional name)"));
+  lines.push(paint("1", "mcp-wiring"));
   lines.push("Configuration");
   lines.push(`  File: ${result.configFile}`);
   lines.push(`  Format: ${result.format}`);

@@ -1,10 +1,6 @@
-# MCP Doctor (provisional name)
+# mcp-wiring
 
 Diagnose MCP server configuration, startup, and protocol connectivity issues from your terminal.
-
-> Provisional internal name: the final product name is pending an owner decision
-> because existing projects use similar names. The CLI, codes, and behavior are
-> name-independent.
 
 ## Problem
 
@@ -67,7 +63,7 @@ See `examples/valid-config.json`, `examples/invalid-json.json`, and
 ## Output
 
 ```text
-MCP Doctor (provisional name)
+mcp-wiring
 Configuration
   File: .mcp.json
   Format: mcpServers

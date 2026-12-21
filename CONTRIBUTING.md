@@ -1,4 +1,4 @@
-# Contributing to mcp-doctor
+# Contributing to mcp-wiring
 
 ## Requirements
 

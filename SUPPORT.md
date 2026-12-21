@@ -2,7 +2,7 @@
 
 Open a GitHub issue with:
 
-- mcp-doctor version (`mcp-doctor --version`)
+- mcp-wiring version (`mcp-wiring --version`)
 - Node.js version and operating system
 - The exact command and a minimal reproduction
 - Expected vs. actual output

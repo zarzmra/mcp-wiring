@@ -25,7 +25,7 @@ async function tmpConfig(
   content: string,
   name = ".mcp.json",
 ): Promise<{ dir: string; file: string }> {
-  const dir = await mkdtemp(path.join(tmpdir(), "mcp-doctor-"));
+  const dir = await mkdtemp(path.join(tmpdir(), "mcp-wiring-"));
   const file = path.join(dir, name);
   await writeFile(file, content);
   return { dir, file };
@@ -125,7 +125,7 @@ describe("checkConfig", () => {
     expect(exitCodeFor(r)).toBe(1);
   });
   it("no config discovered -> MCP001", async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "mcp-doctor-"));
+    const dir = await mkdtemp(path.join(tmpdir(), "mcp-wiring-"));
     const r = await checkConfig({ cwd: dir });
     expect(r.findings[0]?.code).toBe("MCP001");
   });
@@ -137,7 +137,7 @@ describe("checkConfig", () => {
     expect(r.checks.some((c) => c.label.startsWith("Tools listed (1)"))).toBe(true);
     expect(exitCodeFor(r)).toBe(0);
     expect(formatTerminal(r)).toContain("[PASS] MCP initialization");
-    expect(JSON.parse(JSON.stringify(r)).tool).toBe("mcp-doctor");
+    expect(JSON.parse(JSON.stringify(r)).tool).toBe("mcp-wiring");
   });
   it("executable not found -> MCP005 and skips connect", async () => {
     const { dir, file } = await tmpConfig(
@@ -199,7 +199,7 @@ describe("checkConfig", () => {
   });
   it("symlink escaping cwd -> MCP011, strict fails fast", async () => {
     const outside = await tmpConfig(stdioConfig("ok"));
-    const dir = await mkdtemp(path.join(tmpdir(), "mcp-doctor-"));
+    const dir = await mkdtemp(path.join(tmpdir(), "mcp-wiring-"));
     await symlink(outside.file, path.join(dir, ".mcp.json"));
     const r = await checkConfig({ cwd: dir, strict: true });
     expect(r.findings.map((f) => f.code)).toContain("MCP011");
