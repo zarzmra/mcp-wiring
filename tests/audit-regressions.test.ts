@@ -3,6 +3,7 @@
 // bloqueantes-antes-de-publicar.md in the audit report.
 import { spawn, execFile } from "node:child_process";
 import { chmod, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -56,6 +57,19 @@ function run(cmd: string, args: string[], cwd?: string): Promise<RunResult> {
 }
 
 let binLink = "";
+let distCli = "";
+/**
+ * Invoke the built CLI the way the platform installs it: through the bin
+ * symlink on POSIX; on Windows npm installs a .cmd shim and file symlinks
+ * need privilege, so run dist/cli.js with Node (argv[1] is still cli.js,
+ * which is what the entry-point check keys on). The symlink-specific
+ * no-op regression stays covered by the POSIX-only tests below.
+ */
+function runBin(args: string[], cwd?: string): Promise<RunResult> {
+  return process.platform === "win32"
+    ? run(node, [distCli, ...args], cwd)
+    : run(binLink, args, cwd);
+}
 beforeAll(async () => {
   // Build dist/ the same way prepack does, then expose it through a symlink
   // named like the installed bin, exactly as npm/pnpm install it.
@@ -67,11 +81,13 @@ beforeAll(async () => {
       (err) => (err ? reject(err) : resolve()),
     );
   });
-  const distCli = path.join(repoRoot, "dist", "cli.js");
+  distCli = path.join(repoRoot, "dist", "cli.js");
   await chmod(distCli, 0o755);
-  const dir = await mkdtemp(path.join(tmpdir(), "mcp-wiring-bin-"));
-  binLink = path.join(dir, "mcp-wiring");
-  await symlink(distCli, binLink);
+  if (process.platform !== "win32") {
+    const dir = await mkdtemp(path.join(tmpdir(), "mcp-wiring-bin-"));
+    binLink = path.join(dir, "mcp-wiring");
+    await symlink(distCli, binLink);
+  }
 }, 60000);
 
 describe("installed bin via symlink (audit: bin was a silent no-op)", () => {
@@ -165,7 +181,19 @@ describe("packaging (audit: no prepack, scoped without public access)", () => {
     expect(pkg.bin["mcp-wiring"]).toBe("dist/cli.js");
   });
   it("npm pack --dry-run tarball contains dist/cli.js and no tests", async () => {
-    const r = await run("npm", ["pack", "--dry-run", "--json"], repoRoot);
+    // `npm` is npm.cmd on Windows and cannot spawn without a shell; run
+    // npm's own JS entry with Node instead (fixed argv, no shell).
+    const nodeDir = path.dirname(node);
+    const npmCli = [
+      path.join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
+      path.join(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+    ].find((candidate) => existsSync(candidate));
+    if (process.platform === "win32") {
+      expect(npmCli, "npm-cli.js next to the Node binary").toBeTruthy();
+    }
+    const r = npmCli
+      ? await run(node, [npmCli, "pack", "--dry-run", "--json"], repoRoot)
+      : await run("npm", ["pack", "--dry-run", "--json"], repoRoot);
     expect(r.code).toBe(0);
     const parsed = JSON.parse(r.stdout) as { files: { path: string }[] }[];
     const files = (parsed[0]?.files ?? []).map((f) => f.path);
@@ -431,7 +459,7 @@ describe("config path handling (audit: directory stack trace, FIFO hang, parent 
     expect(r.findings[0]?.code).toBe("MCP001");
     expect(r.findings[0]?.message).toContain("directory");
     expect(exitCodeFor(r)).toBe(1);
-    const cli = await run(binLink, ["check", "--config", dir, "--format", "json"], dir);
+    const cli = await runBin(["check", "--config", dir, "--format", "json"], dir);
     expect(cli.code).toBe(1);
     expect(cli.stderr).not.toContain("EISDIR");
     expect(() => JSON.parse(cli.stdout)).not.toThrow();

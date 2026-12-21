@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows CI: tests no longer spawn `npm` (npm.cmd) or the bin symlink;
+  `npm pack` runs through `npm-cli.js` with Node and the CLI through
+  `dist/cli.js` with Node, both without a shell.
+
 ### Added
 
 - Initial MVP implementation.
