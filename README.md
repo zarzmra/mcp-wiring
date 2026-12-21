@@ -1,4 +1,5 @@
 # mcp-wiring
+[![License:MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6.svg)](https://www.typescriptlang.org/)
 
 Diagnose MCP server configuration, startup, and protocol connectivity issues from your terminal.
 
@@ -194,3 +195,7 @@ MIT, Copyright (c) 2026 zarzmra.
 
 - [permission-surface](https://github.com/zarzmra/permission-surface) — audit local AI-agent permissions, configuration risks and exposed secrets.
 - [touched-tests](https://github.com/zarzmra/touched-tests) — run the tests affected by your Git changes.
+
+## Support
+
+If mcp-wiring helps you, consider supporting its development through my [Amazon wishlist](https://www.amazon.com.mx/hz/wishlist/ls/2IR9SKRCKU7UO).
