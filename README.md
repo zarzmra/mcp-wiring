@@ -43,9 +43,9 @@ npx --yes @zarzmra/mcp-wiring explain MCP005
 ```
 
 `npx` downloads the published package into npm's cache and executes its
-`mcp-wiring` command. The npm executable in the upcoming `0.1.1` release is a small wrapper that
-explicitly calls the CLI entry point, so execution does not depend on resolving
-npm's platform-specific shim back to the compiled file.
+`mcp-wiring` command. The npm executable in the upcoming `0.1.1` release is a
+small wrapper that explicitly calls the CLI entry point, so execution does not
+depend on resolving npm's platform-specific shim back to the compiled file.
 
 The currently published npm version is `0.1.0`; it does not contain this
 wrapper fix. Version `0.1.1` is prepared in the repository and will be
