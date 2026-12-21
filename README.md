@@ -1,0 +1,129 @@
+# MCP Doctor (provisional name)
+
+Diagnose MCP server configuration, startup, and protocol connectivity issues from your terminal.
+
+> Provisional internal name: the final product name is pending an owner decision
+> because existing projects use similar names. The CLI, codes, and behavior are
+> name-independent.
+
+## Problem
+
+You configured an MCP server in Claude Code, Cursor, VS Code, or OpenCode and it
+does not start, does not connect, or shows no tools. The client usually gives you
+one vague error.
+
+## Solution
+
+One local command that validates the configuration file, resolves executables and
+environment references, then probes each enabled server with the official MCP
+client SDK (initialize + `tools/list` only — it never executes tools) and reports
+stable diagnostic codes with a suggested fix.
+
+## Features
+
+- Discovers `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `opencode.json`, `mcp.json`, or takes `--config`.
+- Parses `mcpServers` (Claude Code/Desktop, Cursor, generic), VS Code `servers`, and OpenCode `mcp` (v1 and v2 shapes), labeling the detected format.
+- Static checks: invalid JSON (line/column), missing command, unresolvable executable, missing env references (names only, never values), malformed args.
+- Live probe with timeout and process cleanup; hanging servers are terminated.
+- Private/local HTTP destinations are blocked unless you pass `--allow-local`.
+- Terminal and JSON output, `explain <code>`, CI-friendly exit codes.
+- Respects `NO_COLOR`; no emojis, no banners, no telemetry, nothing transmitted.
+
+## Installation
+
+Requires Node.js 24+ and pnpm.
+
+```sh
+pnpm install
+pnpm build
+node dist/cli.js --help
+```
+
+Not yet published to npm.
+
+## Quick start
+
+```sh
+node dist/cli.js check
+node dist/cli.js check --config ./.mcp.json
+node dist/cli.js check --format json
+node dist/cli.js check --strict --timeout 5000
+node dist/cli.js check --no-connect   # validate configuration only
+node dist/cli.js explain MCP005
+```
+
+## Usage
+
+`check` options: `--config <path>`, `--format terminal|json`, `--strict`
+(warnings become errors), `--timeout <ms>`, `--allow-local`, `--no-connect`.
+
+Exit codes: `0` no errors, `1` diagnostic errors found, `2` invalid CLI usage.
+
+## Examples
+
+See `examples/valid-config.json`, `examples/invalid-json.json`, and
+`examples/missing-command.json`.
+
+## Output
+
+```text
+MCP Doctor (provisional name)
+Configuration
+  File: .mcp.json
+  Format: mcpServers
+  Servers found: 1
+  [PASS] Configuration parsed
+Server: fake
+  [PASS] Environment validated
+  [PASS] Command resolved
+  [PASS] MCP initialization
+  [PASS] Tools listed (1)
+Result
+  5 checks passed
+  0 issue(s) found
+  0 checks skipped
+```
+
+## Configuration
+
+Supported shapes are documented in `docs/CONFIGURATION-SUPPORT.md`; diagnostic
+codes in `docs/DIAGNOSTICS.md`.
+
+## Security
+
+Servers are started with argument arrays, never through a shell. Environment
+values and headers are never printed; stderr is capped and redacted. See
+`docs/SECURITY.md`.
+
+## Supported environments
+
+Node.js 24+ on Linux (verified). macOS/Windows use the same code paths
+(PATH/PATHEXT handling included) but were not verified on real machines yet.
+
+## Limitations
+
+- JSON only; JSONC comments/trailing commas are reported as invalid JSON.
+- SSE-only remote servers are not probed (Streamable HTTP only).
+- It diagnoses; it does not edit configuration or invoke tools. For interactive
+  inspection use MCP Inspector.
+
+## Development
+
+```sh
+pnpm install --frozen-lockfile
+pnpm check
+pnpm coverage
+```
+
+## Testing
+
+Vitest suite with a controlled local fake MCP server (ok / hang / fail-init /
+fail-tools modes). No external servers are contacted.
+
+## Contributing
+
+See `CONTRIBUTING.md`.
+
+## License
+
+MIT, Copyright (c) 2026 zarzmra.
