@@ -219,6 +219,10 @@ describe("redact and redactSecrets shapes", () => {
   it("redacts Digest/Token schemes, quoted and provider-shaped secrets", () => {
     const cases: [string, string][] = [
       ["Authorization: Digest 0123456789abcdef0123456789abcdef", "0123456789abcdef"],
+      [
+        'Authorization: Digest username="u", response="0123456789abcdef0123456789abcdef"',
+        "0123456789abcdef",
+      ],
       ["Token abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"],
       ["password='correct horse battery'", "correct horse"],
       ['"refresh_token": "refreshvalue123456"', "refreshvalue123456"],
