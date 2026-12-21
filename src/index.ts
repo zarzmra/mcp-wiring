@@ -9,7 +9,7 @@ import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotoc
 
 /** Product name approved by the owner on 2026-12-21. */
 export const TOOL_NAME = "mcp-wiring";
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 
 export type Severity = "error" | "warning";
 export interface DiagnosticInfo {
