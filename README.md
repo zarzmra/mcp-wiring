@@ -21,40 +21,48 @@ stable diagnostic codes with a suggested fix.
 - Discovers `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `opencode.json`, `mcp.json`, or takes `--config`.
 - Parses `mcpServers` (Claude Code/Desktop, Cursor, generic), VS Code `servers`, and OpenCode `mcp` (v1 and v2 shapes), labeling the detected format.
 - Static checks: invalid JSON (line/column), missing command, unresolvable executable, missing env references (names only, never values), malformed args.
-- Live probe with timeout and whole-process-tree cleanup; hanging servers
-  and the children they spawn are terminated.
-- Private/local HTTP destinations (including cloud metadata addresses and
-  hostnames that resolve to private addresses) are blocked unless you pass
-  `--allow-local`.
+- Live probe with timeout and whole-process-tree cleanup; hanging servers and the children they spawn are terminated.
+- Private/local HTTP destinations (including cloud metadata addresses and hostnames that resolve to private addresses) are blocked unless you pass `--allow-local`.
 - Terminal and JSON output, `explain <code>`, CI-friendly exit codes.
-- Respects `NO_COLOR`; no emojis, no banners, no telemetry, nothing transmitted.
+- Respects `NO_COLOR`; no banners, no telemetry, nothing transmitted.
 
-## Installation
+## Requirements
 
-Requires Node.js 24+.
+Node.js 24 or newer.
 
-The npm package is not published yet. After its first public release, install the CLI globally:
+## Run without installing
+
+The package is distributed through npm. Once published, run it directly with
+`npx`; no global installation is required:
 
 ```sh
-npm install --global @zarzmra/mcp-wiring
-mcp-wiring --help
+npx --yes @zarzmra/mcp-wiring check --no-connect
+npx --yes @zarzmra/mcp-wiring check --connect
+npx --yes @zarzmra/mcp-wiring check --format json
+npx --yes @zarzmra/mcp-wiring explain MCP005
 ```
 
-Or run it once without installing:
+`npx` downloads the package into npm's cache and executes it. You do not need
+to install `mcp-wiring` globally or add it to a project's dependencies.
+
+**Publication status:** the first npm release has not yet been published. Until
+then, run the CLI from a source checkout:
 
 ```sh
-npx @zarzmra/mcp-wiring check --no-connect
+pnpm install --frozen-lockfile
+pnpm build
+node dist/cli.js check --no-connect
 ```
 
 ## Quick start
 
 ```sh
-mcp-wiring check --no-connect          # static checks only; never starts anything
-mcp-wiring check --config ./.mcp.json  # explicit file: validates and probes its servers
-mcp-wiring check --connect             # auto-discovered file: probe only when you say so
-mcp-wiring check --format json
-mcp-wiring check --strict --timeout 5000
-mcp-wiring explain MCP005
+npx --yes @zarzmra/mcp-wiring check --no-connect
+npx --yes @zarzmra/mcp-wiring check --config ./.mcp.json
+npx --yes @zarzmra/mcp-wiring check --connect
+npx --yes @zarzmra/mcp-wiring check --format json
+npx --yes @zarzmra/mcp-wiring check --strict --timeout 5000
+npx --yes @zarzmra/mcp-wiring explain MCP005
 ```
 
 > **An MCP configuration can run programs on your machine.** Probing a stdio
@@ -97,8 +105,7 @@ server with no network or package downloads; run it from a checkout of this
 repository (`pnpm install --frozen-lockfile && pnpm build`):
 
 ```sh
-mcp-wiring check --config examples/valid-config.json
-# or, without installing: node dist/cli.js check --config examples/valid-config.json
+node dist/cli.js check --config examples/valid-config.json
 ```
 
 See also `examples/invalid-json.json` and `examples/missing-command.json`.
@@ -145,10 +152,13 @@ TOCTOU limit. See `docs/SECURITY.md`.
 
 Node.js 24+. The current GitHub Actions matrix has passed on Ubuntu, macOS,
 and Windows with Node.js 24; each job runs the frozen-lockfile install, full
-check, and coverage suite, then packs the package with `npm pack`, installs the tarball into a clean project outside the repository (with the repository's `dist/` moved away) and runs the installed CLI through `npx` and its bin shim (`--version`, `--help`, invalid command and option exit codes). `--allow-local` disables the private-destination
-protection entirely — only use it for destinations you control. mcp-wiring
-is not a sandbox against a malicious configuration (see the DNS TOCTOU limit
-in `docs/SECURITY.md`).
+check, and coverage suite, then packs the package with `npm pack`, installs
+the tarball into a clean project outside the repository (with the repository's
+`dist/` moved away) and runs the installed CLI through `npx` and its bin shim
+(`--version`, `--help`, invalid command and option exit codes). `--allow-local`
+disables the private-destination protection entirely — only use it for
+destinations you control. mcp-wiring is not a sandbox against a malicious
+configuration (see the DNS TOCTOU limit in `docs/SECURITY.md`).
 
 ## Limitations
 
