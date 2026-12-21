@@ -1,5 +1,8 @@
-import { access, lstat, readFile, realpath } from "node:fs/promises";
+import { access, lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { constants } from "node:fs";
+import { execFile } from "node:child_process";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import path from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
@@ -104,18 +107,18 @@ export const DIAGNOSTICS: Record<string, DiagnosticInfo> = {
     code: "MCP011",
     title: "Unsafe configuration path or destination",
     description:
-      "The configuration path resolves outside the working directory through a symlink, or a remote server points at a private/local address.",
+      "The configuration path resolves outside the working directory through a symlink (file or parent directory), or a remote server points at a private/local address, including a hostname that resolves to one.",
     remediation:
-      "Use a configuration file inside the project, or pass --allow-local only for a local server you intentionally run.",
+      "Use a configuration file inside the project (fatal under --strict), or pass --allow-local only for a local server you intentionally run.",
     severity: "warning",
   },
   MCP012: {
     code: "MCP012",
     title: "Unsupported configuration format",
     description:
-      "No supported MCP configuration shape (mcpServers, servers, or OpenCode mcp) was found.",
+      "No supported MCP configuration shape (mcpServers, servers, or OpenCode mcp) was found, or the server uses a transport that is not probed (SSE).",
     remediation:
-      "Use a documented client format. This tool does not guess or silently reinterpret unknown formats.",
+      "Use a documented client format. SSE-only servers are validated statically; use a Streamable HTTP endpoint for a live probe. This tool does not guess or silently reinterpret unknown formats.",
     severity: "error",
   },
 };
@@ -134,7 +137,7 @@ export interface CheckLine {
 }
 export interface ServerConfig {
   name: string;
-  transport: "stdio" | "http";
+  transport: "stdio" | "http" | "sse";
   command?: string;
   args: string[];
   env: Record<string, string>;
@@ -165,13 +168,19 @@ export interface CheckOptions {
   allowLocal?: boolean;
   connect?: boolean;
   env?: Record<string, string | undefined>;
+  /**
+   * Resolver used for the DNS private-address check before probing an HTTP
+   * hostname. Injectable for tests; defaults to the system resolver
+   * (dns.lookup with all addresses). Must return every A/AAAA address.
+   */
+  resolveHost?: (hostname: string) => Promise<string[]>;
 }
 
-function finding(code: string, message: string, server?: string): Finding {
+function finding(code: string, message: string, server?: string, severity?: Severity): Finding {
   const info = DIAGNOSTICS[code] as DiagnosticInfo;
   return {
     code,
-    severity: info.severity,
+    severity: severity ?? info.severity,
     ...(server ? { server } : {}),
     message,
     remediation: info.remediation,
@@ -180,11 +189,43 @@ function finding(code: string, message: string, server?: string): Finding {
 export function explain(code: string): DiagnosticInfo | undefined {
   return DIAGNOSTICS[code.toUpperCase()];
 }
+const SENSITIVE_KEY =
+  "(?:api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|passwd|credentials?|authorization|cookie|session(?:[_-]?id)?)";
+/**
+ * Redact credential-shaped values from arbitrary text (server stderr, SDK
+ * error messages, our own findings) before it reaches terminal or JSON.
+ * Covers Authorization schemes, JWTs, URL userinfo, sensitive KEY=value /
+ * "key": "value" pairs (including names like MY_CREDENTIAL), and common
+ * provider token prefixes. Exact known secret values from the configuration
+ * are removed separately by redactSecrets().
+ */
 export function redact(text: string): string {
   return text
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]")
-    .replace(/((?:api[_-]?key|token|secret|password)["'\s:=]+)[^\s"',}]+/gi, "$1[REDACTED]")
-    .replace(/\b(?:sk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/g, "[REDACTED]");
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/gi, "$1[REDACTED]@")
+    .replace(/\b(Bearer|Basic|Digest|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED]")
+    .replace(
+      new RegExp(
+        `(["']?[\\w.-]*?${SENSITIVE_KEY}[\\w.-]*["']?\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s"',}]+)`,
+        "gi",
+      ),
+      "$1[REDACTED]",
+    )
+    .replace(/\b(?:sk|rk|pk)[-_](?:live|test)[-_][A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
+    .replace(
+      /\b(?:sk|ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs]|glpat|npm|pypi)[-_][A-Za-z0-9_-]{8,}\b/g,
+      "[REDACTED]",
+    )
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
+    .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]");
+}
+/** Remove exact occurrences of known secret values, then apply redact(). */
+export function redactSecrets(text: string, secrets: Iterable<string>): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret.length >= 4) out = out.split(secret).join("[REDACTED]");
+  }
+  return redact(out);
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -212,6 +253,20 @@ function normalizeServer(
     return undefined;
   }
   const disabled = raw["disabled"] === true || raw["enabled"] === false;
+  if (disabled) {
+    // A disabled server is reported as skipped and never validated or
+    // probed: errors inside its entry must not fail the check.
+    const url = typeof raw["url"] === "string" ? raw["url"] : undefined;
+    return {
+      name,
+      transport: url !== undefined || raw["type"] === "remote" ? "http" : "stdio",
+      args: [],
+      env: {},
+      ...(url ? { url } : {}),
+      headers: {},
+      disabled,
+    };
+  }
   // OpenCode local: command is [executable, ...args], environment instead of env.
   if (format === "opencode") {
     if (raw["type"] === "remote") {
@@ -267,6 +322,15 @@ function normalizeServer(
   }
   const type = typeof raw["type"] === "string" ? raw["type"] : undefined;
   const url = typeof raw["url"] === "string" ? raw["url"] : undefined;
+  if (type !== undefined && !["stdio", "http", "sse", "streamable-http"].includes(type)) {
+    findings.push(
+      finding(
+        "MCP003",
+        `Server "${name}" has unknown transport type "${type}". Supported types: stdio, http, streamable-http, sse (diagnosed, not probed).`,
+        name,
+      ),
+    );
+  }
   if (url !== undefined || type === "http" || type === "sse" || type === "streamable-http") {
     if (!url)
       findings.push(finding("MCP003", `Remote server "${name}" is missing a url string.`, name));
@@ -275,7 +339,9 @@ function normalizeServer(
       findings.push(finding("MCP003", `Server "${name}" headers must map names to strings.`, name));
     return {
       name,
-      transport: "http",
+      // SSE-only servers are diagnosed explicitly, never probed as if they
+      // spoke Streamable HTTP.
+      transport: type === "sse" ? "sse" : "http",
       args: [],
       env: {},
       ...(url ? { url } : {}),
@@ -371,18 +437,67 @@ export function parseConfigText(text: string): ParsedConfig {
 
 const ENV_REF =
   /\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g;
-export function envRefs(value: string): { name: string; hasDefault: boolean }[] {
-  const out: { name: string; hasDefault: boolean }[] = [];
+/**
+ * Editor/host predefined variables (VS Code substitution variables). The
+ * host supplies these at launch time, so they are never MCP006. The ones we
+ * can resolve locally (workspaceFolder, workspaceFolderBasename, userHome,
+ * pathSeparator, cwd) are expanded; the rest are left literal for the host.
+ */
+export const HOST_VARIABLES = new Set([
+  "workspaceFolder",
+  "workspaceFolderBasename",
+  "fileWorkspaceFolder",
+  "file",
+  "relativeFile",
+  "relativeFileDirname",
+  "fileBasename",
+  "fileBasenameNoExtension",
+  "fileDirname",
+  "fileExtname",
+  "lineNumber",
+  "selectedText",
+  "execPath",
+  "defaultBuildTask",
+  "pathSeparator",
+  "userHome",
+  "cwd",
+]);
+export interface EnvRef {
+  name: string;
+  hasDefault: boolean;
+  host?: boolean;
+}
+export function envRefs(value: string): EnvRef[] {
+  const out: EnvRef[] = [];
   for (const m of value.matchAll(ENV_REF)) {
-    out.push({ name: (m[1] ?? m[3]) as string, hasDefault: m[2] !== undefined });
+    const name = (m[1] ?? m[3]) as string;
+    // ${env:workspaceFolder} is an explicit environment lookup, not the
+    // host variable, so only the bare ${name} form counts as host-provided.
+    const host = m[3] === undefined && !m[0].startsWith("${env:") && HOST_VARIABLES.has(name);
+    out.push({
+      name,
+      hasDefault: m[2] !== undefined,
+      ...(host ? { host: true } : {}),
+    });
   }
   return out;
 }
-export function expandEnv(value: string, env: Record<string, string | undefined>): string {
+export function expandEnv(
+  value: string,
+  env: Record<string, string | undefined>,
+  cwd?: string,
+): string {
   return value.replace(
     ENV_REF,
-    (_all, a: string | undefined, def: string | undefined, b: string | undefined) => {
+    (all, a: string | undefined, def: string | undefined, b: string | undefined) => {
       const name = (a ?? b) as string;
+      if (b === undefined && !all.startsWith("${env:") && HOST_VARIABLES.has(name)) {
+        if (name === "workspaceFolder" || name === "cwd") return cwd ?? all;
+        if (name === "workspaceFolderBasename") return cwd ? path.basename(cwd) : all;
+        if (name === "userHome") return env["HOME"] ?? all;
+        if (name === "pathSeparator") return path.sep;
+        return all; // host-only value (file, selectedText, ...): leave literal
+      }
       return env[name] ?? def ?? "";
     },
   );
@@ -414,21 +529,157 @@ export async function resolveExecutable(
   return undefined;
 }
 
-export function isPrivateHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h.endsWith(".local") || h === "::1") return true;
-  const parts = h.split(".").map(Number);
-  if (parts.length === 4 && parts.every((p) => Number.isInteger(p))) {
-    const [a, b] = parts as [number, number, number, number];
-    return (
-      a === 127 ||
-      a === 10 ||
-      (a === 192 && b === 168) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      a === 0
-    );
+function parseIpv4(host: string): [number, number, number, number] | undefined {
+  // Single-integer forms (2130706433, 0x7f000001) are normalized by the URL
+  // parser before they reach us, but classify them too for direct callers.
+  if (/^(?:0x[0-9a-f]+|\d+)$/.test(host)) {
+    const n = Number(host);
+    if (Number.isInteger(n) && n >= 0 && n <= 0xffffffff)
+      return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+    return undefined;
   }
-  return h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd");
+  const parts = host.split(".");
+  if (parts.length !== 4) return undefined;
+  const nums = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (nums.some((p) => !Number.isInteger(p) || p > 255)) return undefined;
+  return nums as [number, number, number, number];
+}
+function isPrivateIpv4([a, b, c]: [number, number, number, number]): boolean {
+  return (
+    a === 0 || // 0.0.0.0/8 "this host"
+    a === 10 || // private
+    a === 127 || // loopback
+    (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT
+    (a === 169 && b === 254) || // link-local, incl. cloud metadata 169.254.169.254
+    (a === 172 && b >= 16 && b <= 31) || // private
+    (a === 192 && b === 0 && c === 0) || // 192.0.0.0/24 IETF special registry
+    (a === 192 && b === 0 && c === 2) || // TEST-NET-1
+    (a === 192 && b === 88 && c === 99) || // 6to4 relay (deprecated)
+    (a === 192 && b === 168) || // private
+    (a === 198 && (b === 18 || b === 19)) || // benchmarking
+    (a === 198 && b === 51 && c === 100) || // TEST-NET-2
+    (a === 203 && b === 0 && c === 113) || // TEST-NET-3
+    a >= 224 // multicast + reserved + broadcast
+  );
+}
+function parseIpv6(host: string): number[] | undefined {
+  let h = host.split("%")[0] as string; // strip zone id
+  const v4Tail = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(h);
+  let tail: number[] = [];
+  if (v4Tail) {
+    const v4 = parseIpv4(v4Tail[1] as string);
+    if (!v4) return undefined;
+    tail = [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
+    h = h.slice(0, h.length - (v4Tail[1] as string).length);
+    if (h.endsWith(":")) h = h.slice(0, -1);
+    if (h === "") h = "::";
+  }
+  const halves = h.split("::");
+  if (halves.length > 2) return undefined;
+  const parseHalf = (s: string): number[] | undefined => {
+    if (s === "") return [];
+    const groups = s.split(":").map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+    return groups.some((g) => Number.isNaN(g)) ? undefined : groups;
+  };
+  const left = parseHalf(halves[0] as string);
+  const right = halves.length === 2 ? parseHalf(halves[1] as string) : [];
+  if (!left || !right) return undefined;
+  const total = left.length + right.length + tail.length;
+  if (halves.length === 1 && total !== 8) return undefined;
+  if (total > 8) return undefined;
+  return [...left, ...Array(8 - total).fill(0), ...right, ...tail];
+}
+function embeddedIpv4(groups: number[], at: number): [number, number, number, number] {
+  const hi = groups[at] as number;
+  const lo = groups[at + 1] as number;
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+function isPrivateIpv6(groups: number[]): boolean {
+  const g = groups;
+  const is = (...prefix: number[]) => prefix.every((v, i) => g[i] === v);
+  if (g.every((v) => v === 0)) return true; // :: unspecified
+  if (is(0, 0, 0, 0, 0, 0, 0, 1)) return true; // ::1 loopback
+  // IPv4-mapped / NAT64 / 6to4: classify by the embedded IPv4 address.
+  if (is(0, 0, 0, 0, 0, 0xffff)) return isPrivateIpv4(embeddedIpv4(g, 6));
+  if (is(0x64, 0xff9b, 0, 0, 0, 0)) return isPrivateIpv4(embeddedIpv4(g, 6));
+  if (is(0x64, 0xff9b, 0x1)) return true; // local-use NAT64 64:ff9b:1::/48
+  if ((g[0] as number) === 0x2002) return isPrivateIpv4(embeddedIpv4(g, 1)); // 6to4
+  if ((g[0] as number) === 0x2001 && (g[1] as number) === 0x0000) return true; // Teredo
+  if ((g[0] as number) === 0x2001 && (g[1] as number) === 0x0db8) return true; // documentation
+  if ((g[0] as number) === 0x2001 && ((g[1] as number) & 0xfff0) === 0x0010) return true; // ORCHID
+  if ((g[0] as number) === 0x2001 && ((g[1] as number) & 0xfff0) === 0x0020) return true; // ORCHIDv2
+  if (is(0x0100, 0, 0, 0)) return true; // 100::/64 discard
+  if (((g[0] as number) & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+  if (((g[0] as number) & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if (((g[0] as number) & 0xff00) === 0xff00) return true; // multicast
+  return false;
+}
+/**
+ * True for loopback/private/link-local/reserved destinations and local
+ * hostnames (localhost, *.localhost, *.local, *.internal). Ordinary
+ * hostnames are never classified by prefix: fc.example.com is public.
+ * Hostnames that merely resolve to private addresses are caught separately
+ * by validateHttpDestination() at probe time.
+ */
+export function isPrivateHost(hostname: string): boolean {
+  const h = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal")
+  )
+    return true;
+  const v4 = parseIpv4(h);
+  if (v4) return isPrivateIpv4(v4);
+  if (h.includes(":")) {
+    const v6 = parseIpv6(h);
+    // An unparseable colon host is not a valid destination; fail closed.
+    return v6 ? isPrivateIpv6(v6) : true;
+  }
+  return false;
+}
+
+export type DestinationVerdict =
+  | { ok: true }
+  | { ok: false; reason: "private-host" | "private-dns" | "dns-failed"; detail: string };
+/**
+ * Validate an HTTP destination before probing: literal/name check first,
+ * then resolve the hostname and block if ANY returned address is private
+ * (mixed public+private answers are a rebinding signal). Note the residual
+ * TOCTOU limit documented in docs/SECURITY.md: the fetch re-resolves, so a
+ * hostile authoritative server with a zero TTL could still rebind between
+ * this check and the connection; pinning the checked IP would break TLS
+ * SNI/certificate validation and Host routing with the SDK transport.
+ */
+export async function validateHttpDestination(
+  url: URL,
+  options: {
+    allowLocal?: boolean;
+    resolveHost?: (hostname: string) => Promise<string[]>;
+  } = {},
+): Promise<DestinationVerdict> {
+  if (options.allowLocal) return { ok: true };
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  if (isPrivateHost(hostname)) return { ok: false, reason: "private-host", detail: hostname };
+  if (isIP(hostname)) return { ok: true }; // public IP literal, nothing to resolve
+  const resolve =
+    options.resolveHost ??
+    (async (name: string) =>
+      (await lookup(name, { all: true, verbatim: true })).map((a) => a.address));
+  let addresses: string[];
+  try {
+    addresses = await resolve(hostname);
+  } catch {
+    return { ok: false, reason: "dns-failed", detail: hostname };
+  }
+  const bad = addresses.find((a) => isPrivateHost(a));
+  if (bad) return { ok: false, reason: "private-dns", detail: `${hostname} -> ${bad}` };
+  return { ok: true };
 }
 
 const DISCOVERY = [
@@ -442,7 +693,8 @@ const DISCOVERY = [
 async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_res, rej) => {
-    timer = setTimeout(() => rej(new Error("__timeout__")), ms);
+    // Clamp: setTimeout overflows above 2^31-1 and would fire immediately.
+    timer = setTimeout(() => rej(new Error("__timeout__")), Math.min(ms, 2147483647));
   });
   try {
     return await Promise.race([p, timeout]);
@@ -450,26 +702,149 @@ async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
     if (timer) clearTimeout(timer);
   }
 }
+/** Resolve after ms at the latest, whatever p does; never rejects. */
+async function bounded(p: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      p.catch(() => undefined),
+      new Promise<void>((res) => {
+        timer = setTimeout(res, ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function descendantPids(root: number): Promise<number[]> {
+  const parentOf = new Map<number, number>();
+  try {
+    // Linux: read ppid from /proc without spawning anything.
+    for (const entry of await readdir("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const statText = await readFile(`/proc/${entry}/stat`, "utf8");
+        // comm may contain spaces/parens; fields after the last ") " are
+        // state, ppid, ...
+        const rest = statText.slice(statText.lastIndexOf(") ") + 2).split(" ");
+        parentOf.set(Number(entry), Number(rest[1]));
+      } catch {
+        // process vanished mid-scan
+      }
+    }
+  } catch {
+    // Not Linux: fall back to ps (POSIX). Windows uses taskkill /T instead.
+    if (process.platform === "win32") return [];
+    const out = await new Promise<string>((resolve) => {
+      execFile("ps", ["-eo", "pid=,ppid="], (err, stdout) => resolve(err ? "" : stdout));
+    });
+    for (const line of out.split("\n")) {
+      const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+      if (m) parentOf.set(Number(m[1]), Number(m[2]));
+    }
+  }
+  const found: number[] = [];
+  const queue = [root];
+  while (queue.length > 0) {
+    const current = queue.shift() as number;
+    for (const [pid, ppid] of parentOf) {
+      if (ppid === current && pid !== root && !found.includes(pid)) {
+        found.push(pid);
+        queue.push(pid);
+      }
+    }
+  }
+  return found;
+}
+/**
+ * Kill a spawned server and every descendant it launched (npx wrappers,
+ * grandchildren holding the stdio pipes). The descendant list is captured
+ * before anything dies, because a dead parent reparents its children and
+ * breaks the chain. SIGTERM first, SIGKILL for survivors; total time is
+ * capped well under a second so cleanup cannot stretch the probe timeout
+ * by the SDK transport's multi-second close waits.
+ */
+async function killProcessTree(root: number): Promise<void> {
+  if (process.platform === "win32") {
+    await bounded(
+      new Promise<void>((resolve) => {
+        execFile("taskkill", ["/PID", String(root), "/T", "/F"], () => resolve());
+      }),
+      1000,
+    );
+    return;
+  }
+  const targets = [...(await descendantPids(root)), root];
+  for (const pid of targets) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // already gone
+    }
+  }
+  const deadline = Date.now() + 300;
+  while (Date.now() < deadline && targets.some(pidAlive))
+    await new Promise((res) => setTimeout(res, 20));
+  for (const pid of targets) {
+    if (!pidAlive(pid)) continue;
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+  const killDeadline = Date.now() + 300;
+  while (Date.now() < killDeadline && targets.some(pidAlive))
+    await new Promise((res) => setTimeout(res, 20));
+}
+
+function httpStatusOf(err: unknown): number | undefined {
+  if (typeof err === "object" && err !== null) {
+    const e = err as { status?: unknown; data?: { status?: unknown }; name?: unknown };
+    for (const status of [e.status, e.data?.status])
+      if (typeof status === "number" && status >= 100 && status <= 599) return status;
+    // The SDK raises UnauthorizedError (no status field) for HTTP 401.
+    if (e.name === "UnauthorizedError") return 401;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  if (/authentication failed/i.test(message)) return 401;
+  const m = /\bHTTP (\d{3})\b/.exec(message) ?? /\bstatus (\d{3})\b/i.exec(message);
+  return m ? Number(m[1]) : undefined;
+}
 
 async function probeServer(
   server: ServerConfig,
   opts: Required<Pick<CheckOptions, "timeoutMs" | "allowLocal">> & {
     env: Record<string, string | undefined>;
     cwd: string;
+    secrets: Set<string>;
+    resolveHost?: (hostname: string) => Promise<string[]>;
   },
   checks: CheckLine[],
   findings: Finding[],
 ): Promise<void> {
-  const client = new Client({ name: TOOL_NAME, version: VERSION });
+  // An empty logger discards SDK diagnostics: nothing the SDK prints may
+  // contaminate stdout (JSON output) or leak to the terminal unredacted.
+  const client = new Client({ name: TOOL_NAME, version: VERSION }, { logger: {} });
   let transport: StdioClientTransport | StreamableHTTPClientTransport | undefined;
   let stderrTail = "";
+  let probeFailed = false;
   try {
     if (server.transport === "stdio") {
       const expandedEnv: Record<string, string> = { ...getDefaultEnvironment() };
-      for (const [k, v] of Object.entries(server.env)) expandedEnv[k] = expandEnv(v, opts.env);
+      for (const [k, v] of Object.entries(server.env))
+        expandedEnv[k] = expandEnv(v, opts.env, opts.cwd);
       transport = new StdioClientTransport({
-        command: expandEnv(server.command as string, opts.env),
-        args: server.args.map((a) => expandEnv(a, opts.env)),
+        command: expandEnv(server.command as string, opts.env, opts.cwd),
+        args: server.args.map((a) => expandEnv(a, opts.env, opts.cwd)),
         env: expandedEnv,
         stderr: "pipe",
         cwd: opts.cwd,
@@ -479,32 +854,52 @@ async function probeServer(
         stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4096);
       });
     } else {
-      const url = new URL(expandEnv(server.url as string, opts.env));
-      if (isPrivateHost(url.hostname) && !opts.allowLocal) {
+      const url = new URL(expandEnv(server.url as string, opts.env, opts.cwd));
+      const verdict = await validateHttpDestination(url, {
+        allowLocal: opts.allowLocal,
+        ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
+      });
+      if (!verdict.ok) {
+        probeFailed = verdict.reason === "dns-failed";
         findings.push(
-          finding(
-            "MCP011",
-            `Server "${server.name}" points at a private/local address (${url.hostname}); connection blocked. Pass --allow-local to probe it intentionally.`,
-            server.name,
-          ),
+          verdict.reason === "dns-failed"
+            ? finding(
+                "MCP009",
+                `Server "${server.name}" hostname could not be resolved (${verdict.detail}); connection not attempted.`,
+                server.name,
+              )
+            : finding(
+                "MCP011",
+                `Server "${server.name}" points at a private/local address (${verdict.detail}); connection blocked. Pass --allow-local to probe it intentionally.`,
+                server.name,
+              ),
         );
-        checks.push({ server: server.name, label: "MCP initialization", status: "skip" });
+        checks.push({
+          server: server.name,
+          label: "MCP initialization",
+          status: verdict.reason === "dns-failed" ? "fail" : "skip",
+        });
         checks.push({ server: server.name, label: "Tools listed", status: "skip" });
         return;
       }
       const headers: Record<string, string> = {};
-      for (const [k, v] of Object.entries(server.headers)) headers[k] = expandEnv(v, opts.env);
+      for (const [k, v] of Object.entries(server.headers))
+        headers[k] = expandEnv(v, opts.env, opts.cwd);
       transport = new StreamableHTTPClientTransport(url, { requestInit: { headers } });
     }
     try {
       await withTimeout(client.connect(transport), opts.timeoutMs);
     } catch (err) {
+      probeFailed = true;
       const isTimeout = err instanceof Error && err.message === "__timeout__";
-      const detail = redact(stderrTail.trim().split("\n").slice(-2).join(" ")).slice(0, 200);
+      const status = httpStatusOf(err);
+      const stderrDetail = stderrTail.trim().split("\n").slice(-2).join(" ");
+      const errDetail = isTimeout || stderrDetail ? "" : err instanceof Error ? err.message : "";
+      const detail = redactSecrets(stderrDetail || errDetail, opts.secrets).slice(0, 200);
       findings.push(
         finding(
           isTimeout ? "MCP008" : "MCP009",
-          `Server "${server.name}" ${isTimeout ? `did not initialize within ${opts.timeoutMs}ms` : "failed MCP initialization"}${detail ? `: ${detail}` : ""}.`,
+          `Server "${server.name}" ${isTimeout ? `did not initialize within ${opts.timeoutMs}ms` : "failed MCP initialization"}${status ? ` (HTTP ${status})` : ""}${detail ? `: ${detail}` : ""}.`,
           server.name,
         ),
       );
@@ -513,29 +908,43 @@ async function probeServer(
       return;
     }
     checks.push({ server: server.name, label: "MCP initialization", status: "pass" });
+    if (!client.getServerCapabilities()?.tools) {
+      // No tools capability: tools/list would only produce an SDK error.
+      // Report the skip instead of calling it.
+      checks.push({
+        server: server.name,
+        label: "Tools listed (server does not advertise tools)",
+        status: "skip",
+      });
+      return;
+    }
     try {
       const { tools } = await withTimeout(client.listTools(), opts.timeoutMs);
       checks.push({ server: server.name, label: `Tools listed (${tools.length})`, status: "pass" });
-    } catch {
+    } catch (err) {
+      probeFailed = true;
+      const status = httpStatusOf(err);
       findings.push(
         finding(
           "MCP010",
-          `Server "${server.name}" initialized but tools/list failed.`,
+          `Server "${server.name}" initialized but tools/list failed${status ? ` (HTTP ${status})` : ""}.`,
           server.name,
         ),
       );
       checks.push({ server: server.name, label: "Tools listed", status: "fail" });
     }
   } finally {
-    try {
-      await client.close();
-    } catch {
-      // already closed / failed transport
-    }
-    try {
-      await transport?.close();
-    } catch {
-      // process already gone
+    const pid = transport instanceof StdioClientTransport ? transport.pid : null;
+    if (probeFailed && pid !== null) {
+      // Failed/hung server: kill the whole tree now instead of waiting out
+      // the SDK transport's multi-second close escalation.
+      await killProcessTree(pid);
+      await bounded(client.close(), 300);
+      await bounded(transport?.close() ?? Promise.resolve(), 300);
+    } else {
+      await bounded(client.close(), 500);
+      await bounded(transport?.close() ?? Promise.resolve(), 500);
+      if (pid !== null && pidAlive(pid)) await killProcessTree(pid);
     }
   }
 }
@@ -560,20 +969,38 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
     }
   }
   const display = configPath ? path.relative(cwd, configPath) || configPath : "(none found)";
-  const finish = (format: string, servers: string[]): CheckResult => ({
-    tool: TOOL_NAME,
-    version: VERSION,
-    configFile: display,
-    format,
-    servers,
-    summary: {
-      passed: checks.filter((c) => c.status === "pass").length,
-      failed: checks.filter((c) => c.status === "fail").length,
-      skipped: checks.filter((c) => c.status === "skip").length,
-    },
-    checks,
-    findings,
-  });
+  // Exact secret values from the configuration (env/header values, URL
+  // userinfo). Collected after parsing; every string in the result is
+  // scrubbed against them so JSON and terminal output cannot echo a secret
+  // a server printed to stderr or embedded in an error.
+  const secrets = new Set<string>();
+  const finish = (format: string, servers: string[]): CheckResult => {
+    const clean = (s: string) => redactSecrets(s, secrets);
+    return {
+      tool: TOOL_NAME,
+      version: VERSION,
+      configFile: clean(display),
+      format,
+      servers: servers.map(clean),
+      summary: {
+        passed: checks.filter((c) => c.status === "pass").length,
+        failed: checks.filter((c) => c.status === "fail").length,
+        skipped: checks.filter((c) => c.status === "skip").length,
+      },
+      checks: checks.map((c) => ({
+        ...(c.server ? { server: clean(c.server) } : {}),
+        label: clean(c.label),
+        status: c.status,
+      })),
+      findings: findings.map((f) => ({
+        code: f.code,
+        severity: f.severity,
+        ...(f.server ? { server: clean(f.server) } : {}),
+        message: clean(f.message),
+        remediation: clean(f.remediation),
+      })),
+    };
+  };
   if (!configPath) {
     findings.push(
       finding("MCP001", `No MCP configuration found. Looked for: ${DISCOVERY.join(", ")}.`),
@@ -582,15 +1009,49 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
     return finish("unknown", []);
   }
   try {
-    const st = await lstat(configPath);
-    if (st.isSymbolicLink()) {
-      const real = await realpath(configPath);
-      const rel = path.relative(cwd, real);
-      if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    await lstat(configPath);
+  } catch {
+    findings.push(finding("MCP001", `Configuration file not found: ${display}.`));
+    checks.push({ label: "Configuration file found", status: "fail" });
+    return finish("unknown", []);
+  }
+  // Reject directories, FIFOs, sockets and devices before opening: reading
+  // a FIFO would block forever, a directory throws a raw stack trace.
+  let fileStat;
+  try {
+    fileStat = await stat(configPath);
+  } catch {
+    findings.push(finding("MCP001", `Configuration file not found: ${display}.`));
+    checks.push({ label: "Configuration file found", status: "fail" });
+    return finish("unknown", []);
+  }
+  if (!fileStat.isFile()) {
+    const kind = fileStat.isDirectory()
+      ? "a directory"
+      : fileStat.isFIFO()
+        ? "a FIFO"
+        : "not a regular file";
+    findings.push(
+      finding("MCP001", `Configuration path is ${kind}, not a readable file: ${display}.`),
+    );
+    checks.push({ label: "Configuration file found", status: "fail" });
+    return finish("unknown", []);
+  }
+  // Symlink escape: a path that lexically sits inside the working directory
+  // but resolves outside it (symlinked file OR symlinked parent directory)
+  // is flagged, and fatal under --strict. An explicitly passed path outside
+  // the working directory is the user's own choice and is allowed.
+  const lexicalRel = path.relative(cwd, configPath);
+  const lexicallyInside = !lexicalRel.startsWith("..") && !path.isAbsolute(lexicalRel);
+  if (lexicallyInside) {
+    try {
+      const [realFile, realCwd] = await Promise.all([realpath(configPath), realpath(cwd)]);
+      const realRel = path.relative(realCwd, realFile);
+      if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
         findings.push(
           finding(
             "MCP011",
-            `Configuration file is a symlink resolving outside the working directory: ${display}.`,
+            `Configuration path resolves outside the working directory through a symlink: ${display}.`,
           ),
         );
         if (options.strict) {
@@ -598,13 +1059,18 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
           return finish("unknown", []);
         }
       }
+    } catch {
+      // realpath failure surfaces as a read error below
     }
+  }
+  let text: string;
+  try {
+    text = await readFile(configPath, "utf8");
   } catch {
-    findings.push(finding("MCP001", `Configuration file not found: ${display}.`));
+    findings.push(finding("MCP001", `Configuration file could not be read: ${display}.`));
     checks.push({ label: "Configuration file found", status: "fail" });
     return finish("unknown", []);
   }
-  const text = await readFile(configPath, "utf8");
   const parsed = parseConfigText(text);
   findings.push(...parsed.findings);
   if (parsed.servers.length === 0) {
@@ -615,6 +1081,19 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
     label: "Configuration parsed",
     status: parsed.findings.length === 0 ? "pass" : "fail",
   });
+  for (const server of parsed.servers) {
+    for (const v of Object.values(server.env)) secrets.add(expandEnv(v, env, cwd));
+    for (const v of Object.values(server.headers)) secrets.add(expandEnv(v, env, cwd));
+    if (server.url) {
+      try {
+        const u = new URL(expandEnv(server.url, env, cwd));
+        if (u.password) secrets.add(decodeURIComponent(u.password));
+        if (u.username) secrets.add(decodeURIComponent(u.username));
+      } catch {
+        // invalid URL is reported in the per-server checks below
+      }
+    }
+  }
   for (const server of parsed.servers) {
     if (server.disabled) {
       checks.push({ server: server.name, label: "Disabled in configuration", status: "skip" });
@@ -632,7 +1111,7 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
     const missing = new Set<string>();
     for (const v of values)
       for (const ref of envRefs(v))
-        if (!ref.hasDefault && env[ref.name] === undefined) missing.add(ref.name);
+        if (!ref.host && !ref.hasDefault && env[ref.name] === undefined) missing.add(ref.name);
     for (const name of missing)
       findings.push(
         finding(
@@ -647,8 +1126,9 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
       status: missing.size === 0 ? "pass" : "fail",
     });
     let staticOk = !hasParseFinding && missing.size === 0;
+    let destinationBlocked = false;
     if (server.transport === "stdio" && server.command) {
-      const resolved = await resolveExecutable(expandEnv(server.command, env), env, cwd);
+      const resolved = await resolveExecutable(expandEnv(server.command, env, cwd), env, cwd);
       if (resolved) checks.push({ server: server.name, label: "Command resolved", status: "pass" });
       else {
         findings.push(
@@ -662,10 +1142,23 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
         staticOk = false;
       }
     }
-    if (server.transport === "http" && server.url) {
+    if ((server.transport === "http" || server.transport === "sse") && server.url) {
       try {
-        new URL(expandEnv(server.url, env));
+        const url = new URL(expandEnv(server.url, env, cwd));
         checks.push({ server: server.name, label: "URL valid", status: "pass" });
+        // Literal/name private destinations are flagged statically, so
+        // --no-connect reports them too. DNS answers are checked at probe
+        // time in validateHttpDestination (no network under --no-connect).
+        if (isPrivateHost(url.hostname) && !options.allowLocal) {
+          destinationBlocked = true;
+          findings.push(
+            finding(
+              "MCP011",
+              `Server "${server.name}" points at a private/local address (${url.hostname}); connection blocked. Pass --allow-local to probe it intentionally.`,
+              server.name,
+            ),
+          );
+        }
       } catch {
         findings.push(
           finding("MCP003", `Server "${server.name}" url is not a valid URL.`, server.name),
@@ -674,14 +1167,34 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
         staticOk = false;
       }
     }
-    if (!staticOk || options.connect === false) {
+    if (server.transport === "sse") {
+      findings.push(
+        finding(
+          "MCP012",
+          `Server "${server.name}" uses the SSE transport, which mcp-wiring does not probe (Streamable HTTP only). Configuration was validated statically; connectivity was not tested.`,
+          server.name,
+          "warning",
+        ),
+      );
+      checks.push({ server: server.name, label: "MCP initialization", status: "skip" });
+      checks.push({ server: server.name, label: "Tools listed", status: "skip" });
+      continue;
+    }
+    if (!staticOk || destinationBlocked || options.connect === false) {
       checks.push({ server: server.name, label: "MCP initialization", status: "skip" });
       checks.push({ server: server.name, label: "Tools listed", status: "skip" });
       continue;
     }
     await probeServer(
       server,
-      { timeoutMs, allowLocal: options.allowLocal ?? false, env, cwd },
+      {
+        timeoutMs,
+        allowLocal: options.allowLocal ?? false,
+        env,
+        cwd,
+        secrets,
+        ...(options.resolveHost ? { resolveHost: options.resolveHost } : {}),
+      },
       checks,
       findings,
     );
@@ -705,14 +1218,14 @@ export function formatTerminal(result: CheckResult, color = false): string {
   const lines: string[] = [];
   lines.push(paint("1", "mcp-wiring"));
   lines.push("Configuration");
-  lines.push(`  File: ${result.configFile}`);
+  lines.push(`  File: ${redact(result.configFile)}`);
   lines.push(`  Format: ${result.format}`);
   lines.push(`  Servers found: ${result.servers.length}`);
   let current: string | undefined;
   for (const check of result.checks) {
     if (check.server && check.server !== current) {
       current = check.server;
-      lines.push(`Server: ${current}`);
+      lines.push(`Server: ${redact(current)}`);
     }
     const tag =
       check.status === "pass"
@@ -720,7 +1233,7 @@ export function formatTerminal(result: CheckResult, color = false): string {
         : check.status === "fail"
           ? paint("31", "[FAIL]")
           : paint("33", "[SKIP]");
-    lines.push(`  ${tag} ${check.label}`);
+    lines.push(`  ${tag} ${redact(check.label)}`);
   }
   lines.push("Result");
   lines.push(`  ${result.summary.passed} checks passed`);
@@ -731,7 +1244,7 @@ export function formatTerminal(result: CheckResult, color = false): string {
     lines.push(`${f.code}  ${(DIAGNOSTICS[f.code] as DiagnosticInfo).title}`);
     lines.push(redact(f.message));
     lines.push("Suggested fix:");
-    lines.push(f.remediation);
+    lines.push(redact(f.remediation));
   }
   return lines.join("\n");
 }

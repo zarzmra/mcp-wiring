@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { Command } from "commander";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { Command, CommanderError } from "commander";
 import { TOOL_NAME, VERSION, checkConfig, exitCodeFor, explain, formatTerminal } from "./index.js";
 
 export function createProgram(): Command {
@@ -74,7 +76,50 @@ export function createProgram(): Command {
   return program;
 }
 
-const entry = process.argv[1] ?? "";
-if (entry.endsWith("cli.js") || entry.endsWith("cli.ts")) {
-  await createProgram().parseAsync(process.argv);
+/**
+ * Run the CLI and return its exit code: 0 success/help/version, 1 diagnostic
+ * errors, 2 invalid usage. Commander reports usage errors (unknown
+ * option/command, missing argument) with exit code 1 by default; they are
+ * remapped to 2 here so CI can tell "you called it wrong" from "your MCP
+ * configuration is broken".
+ */
+export async function main(argv: string[] = process.argv): Promise<number> {
+  const program = createProgram();
+  program.exitOverride();
+  for (const sub of program.commands) sub.exitOverride();
+  const previousExitCode = process.exitCode;
+  process.exitCode = undefined;
+  try {
+    if (argv.length <= 2) {
+      console.error(program.helpInformation());
+      return 2;
+    }
+    await program.parseAsync(argv);
+    return typeof process.exitCode === "number" ? process.exitCode : 0;
+  } catch (err) {
+    if (err instanceof CommanderError) return err.exitCode === 0 ? 0 : 2;
+    throw err;
+  } finally {
+    process.exitCode = previousExitCode;
+  }
+}
+
+/**
+ * True when this file is the process entry point, including when npm/pnpm
+ * invoke it through the installed bin symlink (argv[1] is then the symlink
+ * path, e.g. .../node_modules/.bin/mcp-wiring, not .../dist/cli.js).
+ * Comparing real paths handles both, and keeps imports (tests, library
+ * use) from running the CLI.
+ */
+export function isEntryPoint(argv1: string | undefined = process.argv[1]): boolean {
+  if (!argv1) return false;
+  try {
+    return realpathSync(argv1) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  process.exitCode = await main();
 }

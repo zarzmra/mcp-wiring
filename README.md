@@ -20,8 +20,11 @@ stable diagnostic codes with a suggested fix.
 - Discovers `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `opencode.json`, `mcp.json`, or takes `--config`.
 - Parses `mcpServers` (Claude Code/Desktop, Cursor, generic), VS Code `servers`, and OpenCode `mcp` (v1 and v2 shapes), labeling the detected format.
 - Static checks: invalid JSON (line/column), missing command, unresolvable executable, missing env references (names only, never values), malformed args.
-- Live probe with timeout and process cleanup; hanging servers are terminated.
-- Private/local HTTP destinations are blocked unless you pass `--allow-local`.
+- Live probe with timeout and whole-process-tree cleanup; hanging servers
+  and the children they spawn are terminated.
+- Private/local HTTP destinations (including cloud metadata addresses and
+  hostnames that resolve to private addresses) are blocked unless you pass
+  `--allow-local`.
 - Terminal and JSON output, `explain <code>`, CI-friendly exit codes.
 - Respects `NO_COLOR`; no emojis, no banners, no telemetry, nothing transmitted.
 
@@ -57,8 +60,14 @@ Exit codes: `0` no errors, `1` diagnostic errors found, `2` invalid CLI usage.
 
 ## Examples
 
-See `examples/valid-config.json`, `examples/invalid-json.json`, and
-`examples/missing-command.json`.
+`examples/valid-config.json` probes `examples/local-mcp-server.mjs`, a local
+server with no network or package downloads; run it from the repository root:
+
+```sh
+node dist/cli.js check --config examples/valid-config.json
+```
+
+See also `examples/invalid-json.json` and `examples/missing-command.json`.
 
 ## Output
 
@@ -88,8 +97,9 @@ codes in `docs/DIAGNOSTICS.md`.
 ## Security
 
 Servers are started with argument arrays, never through a shell. Environment
-values and headers are never printed; stderr is capped and redacted. See
-`docs/SECURITY.md`.
+values and headers are never printed; stderr, error messages, and both
+output formats are redacted. The DNS destination check has a documented
+TOCTOU limit. See `docs/SECURITY.md`.
 
 ## Supported environments
 
@@ -99,7 +109,8 @@ Node.js 24+ on Linux (verified). macOS/Windows use the same code paths
 ## Limitations
 
 - JSON only; JSONC comments/trailing commas are reported as invalid JSON.
-- SSE-only remote servers are not probed (Streamable HTTP only).
+- SSE-only remote servers are not probed (Streamable HTTP only); they are
+  validated statically and reported with MCP012 as a warning.
 - It diagnoses; it does not edit configuration or invoke tools. For interactive
   inspection use MCP Inspector.
 
@@ -114,7 +125,9 @@ pnpm coverage
 ## Testing
 
 Vitest suite with a controlled local fake MCP server (ok / hang / fail-init /
-fail-tools modes). No external servers are contacted.
+fail-tools / no-tools / leak / spawn-hang modes), a symlink bin test, and
+audit regression tests. No external servers are contacted; DNS checks use an
+injected resolver.
 
 ## Contributing
 

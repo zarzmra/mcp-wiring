@@ -1,15 +1,40 @@
 # Security model
 
 - No `shell: true`; stdio servers spawn with separated arguments.
-- Only `initialize` and `tools/list` are sent. Tools are never executed.
-- Per-server timeout (default 10s); the client/transport is always closed,
-  terminating the child process.
-- stderr is capped to a 4 KiB tail and redacted before display.
-- Environment values and header values are never printed; only missing
-  variable names are reported.
-- HTTP probing only uses URLs from the configuration; private/local
-  destinations are blocked unless `--allow-local` is passed. This is not a
-  port scanner.
-- A config symlink resolving outside the working directory raises MCP011
-  (fatal with `--strict`).
-- No telemetry, no network calls besides the configured MCP server itself.
+- Only `initialize` and `tools/list` are sent (and `tools/list` only when
+  the server advertises the tools capability). Tools are never executed.
+  SSE-only servers are diagnosed statically and never probed.
+- Per-server timeout (default 10s). On failure or timeout the whole spawned
+  process tree is terminated (SIGTERM, then SIGKILL for survivors), so
+  wrapper processes (npx) and grandchildren holding the stdio pipes do not
+  outlive the probe; cleanup time is bounded well under a second.
+- stderr is capped to a 4 KiB tail. Terminal and JSON output are redacted:
+  Authorization schemes (Bearer/Basic/...), JWTs, URL userinfo, sensitive
+  `KEY=value` pairs (including names like `MY_CREDENTIAL`), common provider
+  token prefixes, and the exact env/header/URL-credential values from the
+  configuration itself. Only missing variable names are reported.
+- SDK diagnostics are discarded, so nothing contaminates stdout; with
+  `--format json`, stdout is exactly one JSON document.
+- HTTP probing only uses URLs from the configuration. Private/local
+  destinations are blocked unless `--allow-local` is passed: loopback,
+  RFC 1918, link-local including the cloud metadata address
+  169.254.169.254, CGNAT 100.64.0.0/10, IPv6 unique-local/link-local,
+  IPv4-mapped/NAT64/6to4 embeddings of private addresses, and the local
+  names `localhost`, `*.localhost`, `*.local`, `*.internal`. Ordinary
+  hostnames are not classified by name prefix. This is not a port scanner.
+- Hostnames are also resolved before connecting and blocked if any returned
+  address is private. Known limit (TOCTOU): the HTTP fetch re-resolves the
+  name, so a hostile authoritative DNS server answering with a zero TTL
+  could rebind between the check and the connection. Pinning the checked IP
+  is not done because it would break TLS SNI/certificate validation and
+  virtual-host routing with the SDK transport. Treat the configuration file
+  as trusted input; the destination check stops accidents and obvious
+  metadata-endpoint probes, it is not a sandbox against a malicious config.
+- A config path that sits inside the working directory but resolves outside
+  it through a symlink (the file itself or a parent directory) raises
+  MCP011 and is fatal with `--strict`. An explicitly passed `--config` path
+  outside the working directory is allowed: that is the user's own choice.
+- The config path must be a regular file; directories, FIFOs, sockets and
+  devices are rejected with a diagnostic instead of being opened.
+- No telemetry, no network calls besides DNS resolution for the destination
+  check and the configured MCP server itself.

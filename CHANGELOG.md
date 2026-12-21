@@ -12,3 +12,19 @@ All notable changes to this project will be documented in this file.
 
 - Adopted the approved product name `mcp-wiring` (package `@zarzmra/mcp-wiring`)
   before first publication; diagnostic/rule codes and behavior are unchanged.
+
+### Fixed
+
+- Adversarial audit fixes before first publication: the installed bin now
+  runs through the npm/pnpm symlink instead of exiting 0 silently; Commander
+  usage errors exit 2; `prepack` builds `dist/` and the scoped package
+  publishes with public access; SSRF destination checks cover metadata,
+  mapped, link-local and CGNAT addresses plus DNS answers; secrets are
+  redacted from stderr, error messages, terminal and JSON output; JSON
+  stdout stays clean for servers without the tools capability; hung servers
+  are killed with their whole process tree inside a bounded cleanup;
+  directory/FIFO config paths and parent-directory symlink escapes are
+  diagnosed cleanly; SSE servers are reported, not probed; editor host
+  variables are not false MCP006; disabled servers with broken entries no
+  longer fail the check; HTTP failures include the status code; the example
+  config now probes a local server without network access.
