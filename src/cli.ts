@@ -66,19 +66,22 @@ unless you pass --connect. On projects you do not trust, use --no-connect.`,
             ["SIGINT", 130],
             ["SIGTERM", 143],
             ["SIGHUP", 129],
+            ["SIGQUIT", 131],
           ] as const
-        ).map(([signal, code]) => {
-          const handler = () => {
-            if (interrupted) {
-              terminateActiveServers();
-              process.exit(interrupted);
-            }
-            interrupted = code;
-            controller.abort();
-          };
-          process.on(signal, handler);
-          return () => process.removeListener(signal, handler);
-        });
+        )
+          .filter(([signal]) => signal !== "SIGQUIT" || process.platform !== "win32")
+          .map(([signal, code]) => {
+            const handler = () => {
+              if (interrupted) {
+                terminateActiveServers();
+                process.exit(interrupted);
+              }
+              interrupted = code;
+              controller.abort();
+            };
+            process.on(signal, handler);
+            return () => process.removeListener(signal, handler);
+          });
         const result = await checkConfig({
           signal: controller.signal,
           ...(opts.config ? { configPath: opts.config } : {}),

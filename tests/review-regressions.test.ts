@@ -1,5 +1,6 @@
 // Findings of the independent review of PR #3, one test per reproduction.
 // Every credential is fictional.
+import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,9 +10,12 @@ import {
   checkConfig,
   formatTerminal,
   isPrivateHost,
+  redact,
+  redactSecrets,
   resolveExecutable,
   type CheckOptions,
 } from "../src/index.js";
+import { ServerProcesses } from "../src/processes.js";
 
 const node = process.execPath;
 const windows = process.platform === "win32";
@@ -197,4 +201,100 @@ describe("dotted IPv4 inside IPv6", () => {
     expect(isPrivateHost("64:ff9b::169.254.169.254")).toBe(true);
     expect(isPrivateHost("::ffff:0:127.0.0.1")).toBe(true);
   });
+});
+
+describe("second review", () => {
+  it("redaction takes linear time, so --timeout and Ctrl-C keep working", () => {
+    const started = Date.now();
+    for (const text of [
+      "token".repeat(20_000),
+      "a".repeat(100_000),
+      "eyJaaaaaaaa-".repeat(8_000),
+      'a="'.repeat(30_000),
+      "\x1b[".repeat(50_000),
+    ]) {
+      redact(text);
+      redactSecrets(text, new Set(["fictional"]));
+    }
+    expect(Date.now() - started).toBeLessThan(3000);
+  }, 60_000);
+
+  it("a secret at the cut of a long text is not printed in part", () => {
+    const secret = "zq85fictionalvalue";
+    for (let offset = 1; offset < secret.length + 2; offset += 3) {
+      const text = "x ".repeat(8000).slice(offset) + secret + " tail".repeat(100);
+      expect(redactSecrets(text, new Set([secret]))).not.toContain("zq85");
+    }
+  });
+
+  const secret = "zq85FictionalX4vT";
+  it.each([
+    ["JSON", { env: { H: `{"Authorization":"Bearer ${secret}"}` } }],
+    ["nested JSON", { env: { H: `{"a":{"apiKey":"${secret}"}}` } }],
+    ["connection string", { env: { DB: `Server=db;User=me;Password=${secret};` } }],
+    ["Token token=", { env: { H: `Token token=${secret}` } }],
+    ["URL option", { args: [`--database-url=postgres://me:${secret}@db/x`] }],
+    ["URL variable", { args: [`DATABASE_URL=postgres://me:${secret}@db/x`] }],
+    ["header option", { args: [`--header=Authorization: Bearer ${secret}`] }],
+    ["env option", { args: [`--env=API_KEY=${secret}`] }],
+    ["query in an option", { args: [`--url=https://a.test/?api_key=${secret}`] }],
+    ["--pat", { args: ["--pat", secret] }],
+    ["--user", { args: ["--user", `me:${secret}`] }],
+    ["inside a shell command", { args: [`srv --token ${secret} --port 1`] }],
+  ])("a credential in %s is redacted alone", async (_name, server) => {
+    const script = `const s = ${JSON.stringify([...secret].reverse().join(""))}.split("").reverse().join("");
+      console.error("one", s); console.error("two", Buffer.from(s).toString("base64url")); process.exit(1);`;
+    const cwd = await mkdtemp(path.join(tmpdir(), "mcp-wiring-second-"));
+    await writeFile(path.join(cwd, "s.cjs"), script);
+    const { env = {}, args = [] } = server as { env?: object; args?: string[] };
+    await writeFile(
+      path.join(cwd, "c.json"),
+      JSON.stringify({
+        mcpServers: { a: { command: process.execPath, args: ["s.cjs", ...args], env } },
+      }),
+    );
+    const out = JSON.stringify(await checkConfig({ configPath: "c.json", cwd, timeoutMs: 8000 }));
+    expect(out).toContain("one");
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain(Buffer.from(secret).toString("base64url"));
+  });
+
+  it.skipIf(windows)("never signals a process that took over a known pid", async () => {
+    const victim = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    try {
+      const processes = new ServerProcesses(() => null);
+      // What is on record when the pid belonged to an earlier process.
+      const seen = (processes as unknown as { seen: Map<number, string> }).seen;
+      seen.set(victim.pid as number, "an earlier start time");
+      expect(processes.hasSurvivors()).toBe(false);
+      await processes.terminate();
+      processes.terminateNow();
+      processes.dispose();
+      expect(victim.exitCode).toBeNull();
+      expect(victim.signalCode).toBeNull();
+    } finally {
+      victim.kill("SIGKILL");
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")(
+    "ends a child without the marker variable whose parent crashed",
+    async () => {
+      const cwd = await mkdtemp(path.join(tmpdir(), "mcp-wiring-clean-"));
+      await writeFile(
+        path.join(cwd, "s.cjs"),
+        `const c = require("child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { env: { PATH: process.env.PATH }, stdio: "ignore" });
+         require("fs").writeFileSync("pid", String(c.pid)); setTimeout(() => process.exit(1), 300);`,
+      );
+      await writeFile(
+        path.join(cwd, "c.json"),
+        JSON.stringify({ mcpServers: { a: { command: process.execPath, args: ["s.cjs"] } } }),
+      );
+      await checkConfig({ configPath: "c.json", cwd, timeoutMs: 8000 });
+      const pid = Number(await readFile(path.join(cwd, "pid"), "utf8"));
+      expect(alive(pid)).toBe(false);
+    },
+  );
 });

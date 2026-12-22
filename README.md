@@ -101,7 +101,7 @@ summary prints `Connectivity verified for all N enabled server(s)` or
 `notes`.
 
 Exit codes: `0` no errors, `1` diagnostic errors found, `2` invalid CLI usage,
-`130`/`143`/`129` interrupted by SIGINT/SIGTERM/SIGHUP (the server being probed is
+`130`/`143`/`129`/`131` interrupted by SIGINT/SIGTERM/SIGHUP/SIGQUIT (the server being probed is
 stopped first).
 A server that was not probed (not authorized, `--no-connect`, a blocked
 private destination with MCP011, or SSE with MCP012) does not fail the run on

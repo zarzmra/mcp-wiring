@@ -192,6 +192,13 @@ describe("IPv6 destination policy", () => {
     ["3fff::1", "documentation (RFC 9637)"],
     ["3fff:fff::1", "end of 3fff::/20"],
     ["2002:a9fe:a9fe::", "6to4 of 169.254.169.254"],
+    ["2606:4700::5efe:10.0.0.1", "ISATAP of a private address"],
+    // Reserved by IANA (IPv6 Global Unicast Address Assignments).
+    ["2d00::1", "2d00::/8"],
+    ["2e00::1", "2e00::/7"],
+    ["3000::1", "3000::/5"],
+    ["3ffe::1", "3ffe::/16, returned 6bone space"],
+    ["3fff:1000::1", "between 3fff::/20 and the end of 2000::/3"],
   ])("blocks %s (%s)", (host) => {
     expect(isPrivateHost(host)).toBe(true);
   });
@@ -205,8 +212,8 @@ describe("IPv6 destination policy", () => {
     ["2001:4:112::1", "AS112"],
     ["2001:30::1", "drone remote ID"],
     ["2620:4f:8000::1", "AS112 direct delegation"],
-    ["3fff:1000::1", "just after 3fff::/20"],
-    ["3ffe::1", "returned 6bone space"],
+    ["2c0f:fb50:4002::1", "AFRINIC, the last block that IANA has assigned"],
+    ["2606:4700::5efe:808:808", "ISATAP of a public address"],
     ["::ffff:8.8.8.8", "IPv4-mapped public"],
     ["64:ff9b::808:808", "NAT64 of a public address"],
     ["2002:808:808::", "6to4 of a public address"],

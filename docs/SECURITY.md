@@ -26,30 +26,39 @@
   process tree is terminated (SIGTERM, then SIGKILL for survivors), so
   wrapper processes (npx) and grandchildren holding the stdio pipes do not
   outlive the probe; cleanup time is bounded well under a second.
-- SIGINT, SIGTERM and SIGHUP stop the server being probed and its process tree
-  before the CLI exits; a second signal kills them at once. Whatever the result
-  of the probe, processes the server started and left behind are terminated
-  too. On Linux they are found through an environment variable given to the
-  server (`MCP_WIRING_PROBE_ID`, a random id with no other meaning); on macOS
-  by sampling the process tree, so a child whose parent dies within the first
-  fraction of a second can be missed. On Windows, children that outlive a
-  server that exited by itself are not found. A program that clears its
-  environment and detaches at the same time escapes on every system. SIGKILL cannot be handled, and on Windows only Ctrl+C
-  is: a server can outlive a CLI that was killed that way.
+- SIGINT, SIGTERM, SIGHUP and SIGQUIT stop the server being probed and its
+  process tree before the CLI exits; a second signal kills them at once.
+  Whatever the result of the probe, processes the server started and left
+  behind are terminated too. They are found by sampling the process tree and,
+  on Linux, through an environment variable given to the server
+  (`MCP_WIRING_PROBE_ID`, a random id with no other meaning). Processes are
+  identified by pid and start time, so a program that gets a reused pid is
+  never signalled. Not found: a child whose parent dies within about 25 ms, if
+  it has no marker variable (macOS, or a cleared environment); a program that
+  keeps starting new processes faster than they are ended; and, on Windows,
+  children that outlive a server that exited by itself. SIGKILL cannot be
+  handled, and on Windows only Ctrl+C is: a server can outlive a CLI that was
+  killed that way.
 - stderr is capped to a 4 KiB tail; when the cap cuts a line, that line is
   dropped, because it could start in the middle of a secret. Terminal and JSON output are redacted:
   Authorization schemes (Bearer/Basic/...), JWTs, URL userinfo, sensitive
   `KEY=value` pairs (including names like `MY_CREDENTIAL`), common provider
   token prefixes, and the exact env/header/URL-credential values from the
   configuration itself, including the credential inside them (the token after
-  `Bearer`, the password of a URL), values referenced from `args`, `command`
-  or `url`, credential flags (`--api-key X`, `--api-key=X`, `NAME=X`) and
-  generated-looking URL segments. Line breaks in server names and messages
+  `Bearer`, pairs such as `Password=X;`, JSON, cookies, the password of a URL),
+  values referenced from `args`, `command` or `url`, credentials in options
+  (`--api-key X`, `--api-key=X`, `NAME=X`, `--header=Name: X`, also inside a
+  shell command) and generated-looking URL segments. Only the first 16,000
+  characters of a text are kept, so that redaction cannot delay `--timeout` or
+  Ctrl+C. Line breaks in server names and messages
   become spaces, so untrusted text cannot add report lines. Only missing
   variable names are reported. Known limits: values shorter than 4 characters
-  are not matched, and a secret written as a plain positional argument or
-  transformed by the server in other ways than URL encoding, JSON escaping or
-  base64 of the whole value cannot be recognized. Review
+  are not matched, and neither are a secret written as a plain positional
+  argument or one that the server transforms in other ways than URL, form,
+  HTML or JSON escaping, or base64 of the whole value (for example uppercase,
+  hexadecimal, a shortened copy, or base64 of a longer text). Short ordinary
+  values, such as an environment variable set to `failed`, are redacted too,
+  even where the word belongs to a message of this tool. Review
   output before sharing it.
 - SDK diagnostics are discarded, so nothing contaminates stdout; with
   `--format json`, stdout is exactly one JSON document.
@@ -60,12 +69,12 @@
   item), and the local
   names `localhost`, `*.localhost`, `*.local`, `*.internal`. Ordinary
   hostnames are not classified by name prefix. This is not a port scanner.
-- IPv6 policy: an address is public only inside `2000::/3`, the one block IANA
-  assigns global unicast addresses from, and only outside its special-purpose
-  blocks (`2001::/23` except the globally reachable entries, `2001:db8::/32`,
-  `3fff::/20`). Everything else is blocked, including deprecated ranges such as
+- IPv6 policy: an address is public only from `2000::` to `2cff::`, the part of
+  the global unicast block `2000::/3` that IANA has not reserved, and only
+  outside the special-purpose blocks (`2001::/23` except the globally reachable
+  entries, `2001:db8::/32`). Everything else is blocked, including deprecated ranges such as
   `fec0::/10` (site-local) and ranges nobody has assigned. IPv4-mapped, NAT64
-  (`64:ff9b::/96`) and 6to4 (`2002::/16`) addresses are classified by the IPv4
+  (`64:ff9b::/96`) 6to4 (`2002::/16`) and ISATAP addresses are classified by the IPv4
   address they embed. ORCHIDv2 (`2001:20::/28`) stays blocked although IANA
   lists it as globally reachable: its addresses are identifiers, not
   destinations. Sources: IANA IPv6 Address Space and IPv6 Special-Purpose

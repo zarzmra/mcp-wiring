@@ -223,6 +223,12 @@ export function explain(code: string): DiagnosticInfo | undefined {
 }
 const SENSITIVE_KEY =
   "(?:api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|passwd|credentials?|authorization|cookie|session(?:[_-]?id)?)";
+const SENSITIVE_WORD = new RegExp(SENSITIVE_KEY, "i");
+/**
+ * Longest text that is redacted. The rest is dropped: untrusted text must not
+ * keep the event loop busy, or neither --timeout nor Ctrl-C would work.
+ */
+const MAX_REDACTED = 16_000;
 /**
  * Neutralize terminal control sequences in untrusted text (server stderr,
  * remote error bodies, configuration strings) so it cannot clear the screen,
@@ -252,8 +258,8 @@ export function sanitizeControl(text: string): string {
       // Remaining C0 controls except \t and \n, DEL, and C1 controls.
       // eslint-disable-next-line no-control-regex -- matching control characters is the point
       .replace(/[\x00-\x08\x0b-\x1f\x7f-\u009f]/g, "")
-      // Bidirectional overrides and Unicode line separators.
-      .replace(/[\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "")
+      // Invisible and bidirectional characters, Unicode line separators.
+      .replace(/[\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "")
   );
 }
 /**
@@ -265,31 +271,41 @@ export function sanitizeControl(text: string): string {
  * are removed separately by redactSecrets().
  */
 export function redact(text: string): string {
-  return sanitizeControl(text)
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/gi, "$1[REDACTED]@")
-    .replace(/\b(Bearer|Basic|Digest|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
-    .replace(/\b(response|nonce|cnonce)\s*=\s*("[^"]*"|'[^']*'|[^\s"',}]+)/gi, "$1=[REDACTED]")
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED]")
-    .replace(
-      new RegExp(
-        `(["']?[\\w.-]*?${SENSITIVE_KEY}[\\w.-]*["']?\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s"',}]+)`,
-        "gi",
-      ),
-      "$1[REDACTED]",
-    )
-    .replace(/\b(?:sk|rk|pk)[-_](?:live|test)[-_][A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
-    .replace(
-      /\b(?:sk|ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs]|glpat|npm|pypi)[-_][A-Za-z0-9_-]{8,}\b/g,
-      "[REDACTED]",
-    )
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
-    .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]");
+  return (
+    sanitizeControl(text)
+      .replace(
+        /([a-z][a-z0-9+.-]{0,30}:\/\/)(?:[^\s/@:]+(?::[^\s/@]*)?|:[^\s/@]+)@/gi,
+        "$1[REDACTED]@",
+      )
+      .replace(/\b(Bearer|Basic|Digest|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
+      .replace(/\b(response|nonce|cnonce)\s*=\s*("[^"]*"|'[^']*'|[^\s"',}]+)/gi, "$1=[REDACTED]")
+      .replace(
+        /\beyJ[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{4,}\b/g,
+        "[REDACTED]",
+      )
+      // Whole names only, then a look inside: a pattern that searches for the
+      // word within the name takes cubic time on "tokentokentoken...".
+      .replace(
+        /(?<![\w.-])([\w.-]+)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s"',}]+)/g,
+        (all, name: string, separator: string) =>
+          SENSITIVE_WORD.test(name) ? `${name}${separator}[REDACTED]` : all,
+      )
+      .replace(/\b(?:sk|rk|pk)[-_](?:live|test)[-_][A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
+      .replace(
+        /\b(?:sk|ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs]|glpat|npm|pypi)[-_][A-Za-z0-9_-]{8,}\b/g,
+        "[REDACTED]",
+      )
+      .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
+      .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]")
+  );
 }
 /** Remove exact occurrences of known secret values, then apply redact(). */
 export function redactSecrets(text: string, secrets: Iterable<string>): string {
   // Sanitize first: a secret split by control sequences ("sec\x1b[0mret")
   // must still match the exact value once the sequences are removed.
-  let out = sanitizeControl(text);
+  let out = sanitizeControl(
+    text.length > MAX_REDACTED ? dropPartialSecret(text.slice(0, MAX_REDACTED), secrets) : text,
+  );
   // Longest first: replacing "abcd" before "abcdefgh" would break the longer
   // match and leave "efgh" visible.
   for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
@@ -311,7 +327,7 @@ function dropPartialSecret(text: string, secrets: Iterable<string>): string {
 }
 /** "--api-key", "API_TOKEN", "sessionId": the name ends in a credential word. */
 const CREDENTIAL_NAME =
-  /(?:^|-)(?:api-?key|key|token|secret|password|passwd|credentials?|auth|authorization|cookie|session-?id|sig|signature)$/;
+  /(?:^|-)(?:api-?key|key|token|secret|\w*password|passwd|passphrase|pass|pwd|pat|credentials?|auth|authorization|cookie|session-?id|sig|signature)$/;
 function isCredentialName(name: string): boolean {
   return CREDENTIAL_NAME.test(
     name
@@ -345,10 +361,9 @@ const PUBLIC_VARIABLES = new Set([
 ]);
 /**
  * Every value of a server entry that must never be echoed: env and header
- * values, the credential inside them (without its "Bearer " style scheme, the
- * password of a URL), URL credentials and query values, and credentials in
- * command and args ("--api-key VALUE", "--api-key=VALUE", "NAME=VALUE",
- * "Authorization: Bearer VALUE", ${VAR} and its default).
+ * values and the credentials inside them, and the credentials in command,
+ * args and url. A credential can be wrapped in a scheme ("Bearer X"), a pair
+ * ("Password=X;", "sid=X"), JSON, a URL or an option ("--header=...").
  */
 function collectSecrets(
   server: ServerConfig,
@@ -360,11 +375,22 @@ function collectSecrets(
     if (value.length < 4) return;
     secrets.add(value);
     // The forms a server's own log or a URL in an error message would show.
-    secrets.add(JSON.stringify(value).slice(1, -1));
-    const base64 = Buffer.from(value).toString("base64");
-    secrets.add(base64).add(base64.replace(/=+$/, ""));
+    const json = JSON.stringify(value).slice(1, -1);
+    secrets.add(json);
+    secrets.add(
+      json.replace(/[^\0-\x7f]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`),
+    );
+    secrets.add(
+      value.replace(/[&<>"']/g, (ch) => (ch === '"' ? "&quot;" : `&${HTML_ENTITIES[ch]};`)),
+    );
+    for (const encoding of ["base64", "base64url"] as const) {
+      const encoded = Buffer.from(value).toString(encoding);
+      secrets.add(encoded).add(encoded.replace(/=+$/, ""));
+    }
     try {
-      secrets.add(encodeURIComponent(value));
+      const encoded = encodeURIComponent(value);
+      secrets.add(encoded).add(new URLSearchParams({ v: value }).toString().slice(2));
+      secrets.add(encoded.replace(/%../g, (escape) => escape.toLowerCase()));
     } catch {
       // a lone surrogate has no URL form
     }
@@ -376,24 +402,69 @@ function collectSecrets(
     addOne(clean.trim());
     if (clean.includes("\n")) for (const line of clean.split("\n")) addOne(line.trim());
   };
-  /** A whole value plus the credential it wraps. */
-  const addCredential = (value: string) => {
+  /** A whole value plus the credentials it wraps. */
+  const addCredential = (value: string, depth = 0) => {
     add(value);
-    const wrapped = /^([A-Za-z][\w-]*)\s+(\S{8,})$/.exec(value.trim());
-    add(wrapped?.[2]);
-    if (wrapped?.[1]?.toLowerCase() === "basic") {
-      const decoded = Buffer.from(wrapped[2] as string, "base64").toString("utf8");
+    const wrapped =
+      /^(?:Bearer|Basic|Token|Digest|ApiKey)\s+(\S{4,})$/i.exec(value.trim()) ??
+      /^[A-Za-z][\w-]*\s+(\S{8,})$/.exec(value.trim());
+    add(wrapped?.[1]);
+    if (wrapped && /^basic\s/i.test(value.trim())) {
+      const decoded = Buffer.from(wrapped[1] as string, "base64").toString("utf8");
       add(decoded);
       add(decoded.slice(decoded.indexOf(":") + 1));
     }
-    for (const m of value.matchAll(/[a-z][a-z0-9+.-]*:\/\/[^\s/@:]*:([^\s/@]+)@/gi)) {
-      add(m[1]);
-      add(percentDecoded(m[1] as string));
-    }
+    scan(value, depth);
   };
-  for (const v of Object.values(server.env)) addCredential(expandEnv(v, env, cwd));
-  for (const v of Object.values(server.headers)) addCredential(expandEnv(v, env, cwd));
+  /** Credentials inside a text that is not one itself. */
+  const scan = (text: string, depth = 0) => {
+    if (depth > 4 || text.length > MAX_REDACTED) return;
+    if (/^\s*[{[]/.test(text)) {
+      try {
+        scanJson(JSON.parse(text), "", depth + 1);
+        return;
+      } catch {
+        // not JSON
+      }
+    }
+    addUrlSecrets(text);
+    // "--name=value", "NAME=value", "Header: value"; the value may be another.
+    const pair = /^-{0,2}([A-Za-z][\w.-]*)\s*[=:]\s*(?!\/\/)(\S.*)$/s.exec(text);
+    if (pair) {
+      if (isCredentialName(pair[1] as string)) addCredential(pair[2] as string, depth + 1);
+      else scan(pair[2] as string, depth + 1);
+    }
+    // "Server=x;Password=y", "Token token=y", "sh -c 'x --token y'"
+    const parts = text.split(/[\s;,&]+/).filter(Boolean);
+    if (parts.length > 1) scanWords(parts, depth + 1);
+  };
+  const scanWords = (words: string[], depth = 0) => {
+    words.forEach((word, i) => {
+      scan(word, depth);
+      const flag = /^--?([A-Za-z][\w-]*)$/.exec(word)?.[1];
+      const next = words[i + 1];
+      if (!flag || !next || next.startsWith("-")) return;
+      if (isCredentialName(flag)) addCredential(next, depth + 1);
+      else if (/^(u|user)$/.test(flag) && next.includes(":"))
+        add(next.slice(next.indexOf(":") + 1));
+    });
+  };
+  const scanJson = (value: unknown, key: string, depth: number) => {
+    if (typeof value === "string") {
+      if (isCredentialName(key)) addCredential(value, depth);
+      else scan(value, depth);
+    } else if (typeof value === "object" && value !== null && depth < 20)
+      for (const [k, v] of Object.entries(value))
+        scanJson(v, Array.isArray(value) ? key : k, depth + 1);
+  };
 
+  for (const [name, raw] of [...Object.entries(server.env), ...Object.entries(server.headers)]) {
+    const value = expandEnv(raw, env, cwd);
+    addCredential(value);
+    // Every cookie, whatever its name.
+    if (/cookie/i.test(name))
+      for (const part of value.split(";")) add(part.slice(part.indexOf("=") + 1).trim());
+  }
   for (const v of [server.command ?? "", server.url ?? "", ...server.args])
     for (const m of v.matchAll(ENV_REF)) {
       const name = (m[1] ?? m[3]) as string;
@@ -402,17 +473,9 @@ function collectSecrets(
       else if (m[2] && isCredentialName(name)) addCredential(m[2]);
     }
   // Some configurations put the arguments inside "command".
-  const words = [...(server.command ?? "").split(/\s+/), ...server.args].map((w) =>
-    expandEnv(w, env, cwd),
+  scanWords(
+    [...(server.command ?? "").split(/\s+/), ...server.args].map((w) => expandEnv(w, env, cwd)),
   );
-  words.forEach((word, i) => {
-    const pair = /^-{0,2}([A-Za-z][\w.-]*)\s*[=:]\s*(\S.*)$/s.exec(word);
-    if (pair && isCredentialName(pair[1] as string)) addCredential(pair[2] as string);
-    else addUrlSecrets(word);
-    const next = words[i + 1];
-    if (/^--?[A-Za-z][\w-]*$/.test(word) && next && !next.startsWith("-"))
-      if (isCredentialName(word.replace(/^-+/, ""))) addCredential(next);
-  });
   if (server.url) addUrlSecrets(expandEnv(server.url, env, cwd));
 
   function addUrlSecrets(text: string): void {
@@ -427,6 +490,8 @@ function collectSecrets(
       add(part);
       add(percentDecoded(part));
     }
+    // What an HTTP client sends for them.
+    if (u.password) addOne(`${percentDecoded(u.username)}:${percentDecoded(u.password)}`);
     for (const pair of u.search.slice(1).split("&")) {
       const at = pair.indexOf("=");
       if (at < 0) continue;
@@ -438,6 +503,7 @@ function collectSecrets(
     for (const segment of u.pathname.split("/")) if (looksGenerated(segment)) add(segment);
   }
 }
+const HTML_ENTITIES: Record<string, string> = { "&": "amp", "<": "lt", ">": "gt", "'": "#39" };
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -844,7 +910,8 @@ function isPrivateIpv6(groups: number[]): boolean {
   const g1 = g[1] as number;
   if (is(0, 0, 0, 0, 0, 0xffff)) return isPrivateIpv4(embeddedIpv4(g, 6)); // IPv4-mapped
   if (is(0x64, 0xff9b, 0, 0, 0, 0)) return isPrivateIpv4(embeddedIpv4(g, 6)); // NAT64
-  if ((g0 & 0xe000) !== 0x2000) return true; // outside 2000::/3
+  // 2d00:: to 3fff:: is reserved: IANA has assigned nothing there.
+  if (g0 < 0x2000 || g0 > 0x2cff) return true;
   if (g0 === 0x2002) return isPrivateIpv4(embeddedIpv4(g, 1)); // 6to4
   if (g0 === 0x2001 && g1 < 0x0200) {
     // 2001::/23 is not globally reachable except for these entries. ORCHIDv2
@@ -858,7 +925,8 @@ function isPrivateIpv6(groups: number[]): boolean {
     );
   }
   if (is(0x2001, 0x0db8)) return true; // documentation
-  if (g0 === 0x3fff && g1 < 0x1000) return true; // 3fff::/20 documentation
+  // ISATAP: the last 32 bits are the IPv4 address of the host.
+  if ((g[4] === 0 || g[4] === 0x200) && g[5] === 0x5efe) return isPrivateIpv4(embeddedIpv4(g, 6));
   return false;
 }
 /**
@@ -1224,8 +1292,9 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
     ).size;
   const finish = (format: string, servers: string[]): CheckResult => {
     // One line each: a newline in a server name or an error message could
-    // otherwise add fake "[PASS]" lines to the report.
-    const clean = (s: string) => redactSecrets(s, secrets).replace(/\s*\n\s*/g, " ");
+    // otherwise add fake "[PASS]" lines to the report, and so could a run of
+    // spaces that the terminal wraps.
+    const clean = (s: string) => redactSecrets(s, secrets).replace(/\s+/g, " ");
     return {
       tool: TOOL_NAME,
       version: VERSION,

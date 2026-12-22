@@ -16,8 +16,9 @@ All notable changes to this project will be documented in this file.
 - A secret cut in half by the 4 KiB stderr cap no longer leaks its second half.
 - SIGINT, SIGTERM and SIGHUP stop the server being probed, with its whole
   process tree, before the CLI exits (130, 143, 129). It used to be orphaned.
-- IPv6 destinations follow an explicit policy: only `2000::/3` minus its
-  special-purpose blocks is public. Newly blocked: `fec0::/10`, `::/96`,
+- IPv6 destinations follow an explicit policy: only `2000::` to `2cff::`,
+  the part of `2000::/3` that IANA has not reserved, minus its special-purpose
+  blocks is public. Newly blocked: `fec0::/10`, `::/96`,
   `2001:2::/48` and the rest of `2001::/23` without a globally reachable entry,
   `3fff::/20`, `5f00::/16`, `100:0:0:1::/64` and all unassigned ranges.
 - Secrets are also redacted when echoed URL-encoded, JSON-escaped or in base64,
@@ -33,6 +34,12 @@ All notable changes to this project will be documented in this file.
   timeout cuts the output in the middle of one.
 - Line breaks in server names and error messages can no longer add fake
   `[PASS]` lines to the report.
+- Server text can no longer block the CLI, and with it `--timeout` and Ctrl+C:
+  redaction takes linear time and long texts are cut.
+- A program that gets the pid of an ended server is never signalled.
+- Credentials inside JSON values, connection strings, cookies, `--header=` and
+  `--env=` options and shell commands are redacted when printed alone.
+- SIGQUIT stops the server too (exit 131).
 
 ### Added
 
