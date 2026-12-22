@@ -27,18 +27,25 @@
   wrapper processes (npx) and grandchildren holding the stdio pipes do not
   outlive the probe; cleanup time is bounded well under a second.
 - SIGINT, SIGTERM and SIGHUP stop the server being probed and its process tree
-  before the CLI exits. After a successful probe, processes the server started
-  and left behind are terminated too. Not covered: children of a server that
-  crashed before the probe ended and, on Windows, children that outlive a
-  server that exited by itself. SIGKILL cannot be handled, and on Windows only Ctrl+C
+  before the CLI exits; a second signal kills them at once. Whatever the result
+  of the probe, processes the server started and left behind are terminated
+  too. On Linux they are found through an environment variable given to the
+  server (`MCP_WIRING_PROBE_ID`, a random id with no other meaning); on macOS
+  by sampling the process tree, so a child whose parent dies within the first
+  fraction of a second can be missed. On Windows, children that outlive a
+  server that exited by itself are not found. A program that clears its
+  environment and detaches at the same time escapes on every system. SIGKILL cannot be handled, and on Windows only Ctrl+C
   is: a server can outlive a CLI that was killed that way.
 - stderr is capped to a 4 KiB tail; when the cap cuts a line, that line is
   dropped, because it could start in the middle of a secret. Terminal and JSON output are redacted:
   Authorization schemes (Bearer/Basic/...), JWTs, URL userinfo, sensitive
   `KEY=value` pairs (including names like `MY_CREDENTIAL`), common provider
   token prefixes, and the exact env/header/URL-credential values from the
-  configuration itself, including environment values referenced from `args`,
-  `command` or `url` and the value after a credential flag. Only missing
+  configuration itself, including the credential inside them (the token after
+  `Bearer`, the password of a URL), values referenced from `args`, `command`
+  or `url`, credential flags (`--api-key X`, `--api-key=X`, `NAME=X`) and
+  generated-looking URL segments. Line breaks in server names and messages
+  become spaces, so untrusted text cannot add report lines. Only missing
   variable names are reported. Known limits: values shorter than 4 characters
   are not matched, and a secret written as a plain positional argument or
   transformed by the server in other ways than URL encoding, JSON escaping or
@@ -63,6 +70,7 @@
   lists it as globally reachable: its addresses are identifiers, not
   destinations. Sources: IANA IPv6 Address Space and IPv6 Special-Purpose
   Address registries, checked on 2026-12-21.
+- `--timeout` and signals also bound the DNS lookup.
 - Hostnames are also resolved before connecting and blocked if any returned
   address is private. The check fails closed: an empty DNS answer, an answer
   that is not a valid IP address, or a resolution error all block the probe.

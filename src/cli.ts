@@ -2,6 +2,7 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
+import { terminateActiveServers } from "./processes.js";
 import { TOOL_NAME, VERSION, checkConfig, exitCodeFor, explain, formatTerminal } from "./index.js";
 
 export function createProgram(): Command {
@@ -57,7 +58,7 @@ unless you pass --connect. On projects you do not trust, use --no-connect.`,
           return;
         }
         // Without this, a signal ends the CLI and leaves the server it started
-        // running. A second signal gets the default behavior (immediate exit).
+        // running. The first signal cleans up; a second one kills at once.
         const controller = new AbortController();
         let interrupted = 0;
         const handlers = (
@@ -68,10 +69,14 @@ unless you pass --connect. On projects you do not trust, use --no-connect.`,
           ] as const
         ).map(([signal, code]) => {
           const handler = () => {
+            if (interrupted) {
+              terminateActiveServers();
+              process.exit(interrupted);
+            }
             interrupted = code;
             controller.abort();
           };
-          process.once(signal, handler);
+          process.on(signal, handler);
           return () => process.removeListener(signal, handler);
         });
         const result = await checkConfig({
@@ -158,6 +163,13 @@ export function isEntryPoint(argv1: string | undefined = process.argv[1]): boole
   }
 }
 
-if (isEntryPoint()) {
-  process.exitCode = await main();
+/**
+ * Set the exit code and leave once the output is flushed. A DNS lookup that
+ * was given up on cannot be cancelled and would keep the process waiting.
+ */
+export function exitWith(code: number): void {
+  process.exitCode = code;
+  process.stdout.write("", () => process.stderr.write("", () => process.exit(code)));
 }
+
+if (isEntryPoint()) exitWith(await main());

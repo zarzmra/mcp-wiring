@@ -695,4 +695,40 @@ describe("signals (audit: an interrupted CLI orphaned the probed server)", () =>
     },
     30_000,
   );
+
+  it.skipIf(process.platform === "win32")(
+    "a second signal during the cleanup kills the tree instead of orphaning it",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "mcp-wiring-signal-"));
+      const pidFile = path.join(dir, "pid");
+      const ignore = "process.on('SIGTERM', () => {}); process.on('SIGINT', () => {});";
+      const script = `${ignore}
+        const c = require("node:child_process").spawn(process.execPath, ["-e", "${ignore} setInterval(() => {}, 1000)"], { stdio: "ignore" });
+        require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, process.pid + " " + c.pid);
+        setInterval(() => {}, 1000);`;
+      await writeFile(path.join(dir, "s.cjs"), script);
+      await writeFile(
+        path.join(dir, "c.json"),
+        JSON.stringify({ mcpServers: { a: { command: node, args: ["s.cjs"] } } }),
+      );
+      const child = spawn(node, [binEntry, "check", "--config", "c.json", "--timeout", "60000"], {
+        cwd: dir,
+        stdio: "ignore",
+      });
+      const exit = new Promise<number | null>((resolve) => child.on("exit", (c) => resolve(c)));
+      let pids: number[] = [];
+      for (let i = 0; i < 320 && pids.length === 0; i++) {
+        const text = await readFile(pidFile, "utf8").catch(() => "");
+        if (text) pids = text.split(" ").map(Number);
+        else await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(pids).toHaveLength(2);
+      child.kill("SIGINT");
+      await new Promise((r) => setTimeout(r, 60));
+      child.kill("SIGINT");
+      expect(await exit).toBe(130);
+      expect(await waitFor(() => !pids.some(alive))).toBe(true);
+    },
+    30_000,
+  );
 });

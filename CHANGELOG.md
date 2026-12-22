@@ -23,8 +23,16 @@ All notable changes to this project will be documented in this file.
 - Secrets are also redacted when echoed URL-encoded, JSON-escaped or in base64,
   when a character is split between two stderr chunks, and when the password
   of a `Basic` header appears decoded.
-- Processes that a server started and left running after a successful probe are
-  terminated (Linux and macOS).
+- Processes that a server started are terminated whatever the result of the
+  probe, also when the server crashed or answered with an error first (Linux
+  and macOS). A second signal during the cleanup kills them at once.
+- Secrets are redacted in a `command` that holds its arguments, in
+  `--flag=value` and `NAME=value` arguments, in the default of a `${VAR:-...}`
+  reference, when an environment value is printed trimmed or without its
+  `Bearer` scheme, when only the password of a URL is printed, and when a
+  timeout cuts the output in the middle of one.
+- Line breaks in server names and error messages can no longer add fake
+  `[PASS]` lines to the report.
 
 ### Added
 
@@ -43,6 +51,8 @@ All notable changes to this project will be documented in this file.
 - Windows: a command written with its extension (`npx.cmd`, `node.exe`) is no
   longer reported as MCP005, a path without extension is resolved through
   `PATHEXT`, and `${userHome}` falls back to `USERPROFILE`.
+- `--timeout` and Ctrl+C apply to the DNS lookup too.
+- Windows: `Path` in any case, quoted `PATH` entries and spaces in `PATHEXT`.
 - A directory is no longer accepted as an executable.
 - README states the version that is actually published on npm.
 
