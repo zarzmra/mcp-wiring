@@ -1,11 +1,12 @@
-import { access, lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { access, lstat, readFile, realpath, stat } from "node:fs/promises";
 import { constants } from "node:fs";
-import { execFile } from "node:child_process";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { StringDecoder } from "node:string_decoder";
 import path from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
+import { PROBE_MARKER, ServerProcesses } from "./processes.js";
 
 /** Product name approved by the owner on 2026-12-21. */
 export const TOOL_NAME = "mcp-wiring";
@@ -195,6 +196,11 @@ export interface CheckOptions {
   verbose?: boolean;
   env?: Record<string, string | undefined>;
   /**
+   * Abort to stop early: the server being probed is terminated with its whole
+   * process tree and the remaining servers are not started.
+   */
+  signal?: AbortSignal;
+  /**
    * Resolver used for the DNS private-address check before probing an HTTP
    * hostname. Injectable for tests; defaults to the system resolver
    * (dns.lookup with all addresses). Must return every A/AAAA address.
@@ -217,6 +223,12 @@ export function explain(code: string): DiagnosticInfo | undefined {
 }
 const SENSITIVE_KEY =
   "(?:api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|passwd|credentials?|authorization|cookie|session(?:[_-]?id)?)";
+const SENSITIVE_WORD = new RegExp(SENSITIVE_KEY, "i");
+/**
+ * Longest text that is redacted. The rest is dropped: untrusted text must not
+ * keep the event loop busy, or neither --timeout nor Ctrl-C would work.
+ */
+const MAX_REDACTED = 16_000;
 /**
  * Neutralize terminal control sequences in untrusted text (server stderr,
  * remote error bodies, configuration strings) so it cannot clear the screen,
@@ -246,6 +258,8 @@ export function sanitizeControl(text: string): string {
       // Remaining C0 controls except \t and \n, DEL, and C1 controls.
       // eslint-disable-next-line no-control-regex -- matching control characters is the point
       .replace(/[\x00-\x08\x0b-\x1f\x7f-\u009f]/g, "")
+      // Invisible and bidirectional characters, Unicode line separators.
+      .replace(/[\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "")
   );
 }
 /**
@@ -257,36 +271,239 @@ export function sanitizeControl(text: string): string {
  * are removed separately by redactSecrets().
  */
 export function redact(text: string): string {
-  return sanitizeControl(text)
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/gi, "$1[REDACTED]@")
-    .replace(/\b(Bearer|Basic|Digest|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
-    .replace(/\b(response|nonce|cnonce)\s*=\s*("[^"]*"|'[^']*'|[^\s"',}]+)/gi, "$1=[REDACTED]")
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED]")
-    .replace(
-      new RegExp(
-        `(["']?[\\w.-]*?${SENSITIVE_KEY}[\\w.-]*["']?\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s"',}]+)`,
-        "gi",
-      ),
-      "$1[REDACTED]",
-    )
-    .replace(/\b(?:sk|rk|pk)[-_](?:live|test)[-_][A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
-    .replace(
-      /\b(?:sk|ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs]|glpat|npm|pypi)[-_][A-Za-z0-9_-]{8,}\b/g,
-      "[REDACTED]",
-    )
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
-    .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]");
+  return (
+    sanitizeControl(text)
+      .replace(
+        /([a-z][a-z0-9+.-]{0,30}:\/\/)(?:[^\s/@:]+(?::[^\s/@]*)?|:[^\s/@]+)@/gi,
+        "$1[REDACTED]@",
+      )
+      .replace(/\b(Bearer|Basic|Digest|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
+      .replace(/\b(response|nonce|cnonce)\s*=\s*("[^"]*"|'[^']*'|[^\s"',}]+)/gi, "$1=[REDACTED]")
+      .replace(
+        /\beyJ[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{4,}\b/g,
+        "[REDACTED]",
+      )
+      // Whole names only, then a look inside: a pattern that searches for the
+      // word within the name takes cubic time on "tokentokentoken...".
+      .replace(
+        /(?<![\w.-])([\w.-]+)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s"',}]+)/g,
+        (all, name: string, separator: string) =>
+          SENSITIVE_WORD.test(name) ? `${name}${separator}[REDACTED]` : all,
+      )
+      .replace(/\b(?:sk|rk|pk)[-_](?:live|test)[-_][A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
+      .replace(
+        /\b(?:sk|ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs]|glpat|npm|pypi)[-_][A-Za-z0-9_-]{8,}\b/g,
+        "[REDACTED]",
+      )
+      .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
+      .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]")
+  );
 }
 /** Remove exact occurrences of known secret values, then apply redact(). */
 export function redactSecrets(text: string, secrets: Iterable<string>): string {
   // Sanitize first: a secret split by control sequences ("sec\x1b[0mret")
   // must still match the exact value once the sequences are removed.
-  let out = sanitizeControl(text);
-  for (const secret of secrets) {
+  let out = sanitizeControl(
+    text.length > MAX_REDACTED ? dropPartialSecret(text.slice(0, MAX_REDACTED), secrets) : text,
+  );
+  // Longest first: replacing "abcd" before "abcdefgh" would break the longer
+  // match and leave "efgh" visible.
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
     if (secret.length >= 4) out = out.split(secret).join("[REDACTED]");
   }
   return redact(out);
 }
+/**
+ * The output may stop in the middle of a secret (a timeout, a crash): remove
+ * a trailing piece that is the beginning of one.
+ */
+function dropPartialSecret(text: string, secrets: Iterable<string>): string {
+  const end = sanitizeControl(text).trimEnd();
+  let cut = 0;
+  for (const secret of secrets)
+    for (let n = Math.min(secret.length - 1, end.length); n >= 4 && n > cut; n--)
+      if (end.endsWith(secret.slice(0, n))) cut = n;
+  return cut > 0 ? `${end.slice(0, end.length - cut)}[REDACTED]` : text;
+}
+/** "--api-key", "API_TOKEN", "sessionId": the name ends in a credential word. */
+const CREDENTIAL_NAME =
+  /(?:^|-)(?:api-?key|key|token|secret|\w*password|passwd|passphrase|pass|pwd|pat|credentials?|auth|authorization|cookie|session-?id|sig|signature)$/;
+function isCredentialName(name: string): boolean {
+  return CREDENTIAL_NAME.test(
+    name
+      .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+      .replace(/[_.]/g, "-")
+      .toLowerCase(),
+  );
+}
+/** Long and mixed enough to be a generated value rather than a word. */
+function looksGenerated(value: string): boolean {
+  return value.length >= 12 && /\d/.test(value) && /[a-z]/i.test(value) && !/[.\s]/.test(value);
+}
+function percentDecoded(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value; // a malformed escape is kept as written
+  }
+}
+/** Variables that describe the machine; hiding them only makes output unreadable. */
+const PUBLIC_VARIABLES = new Set([
+  "HOME",
+  "USERPROFILE",
+  "PATH",
+  "PWD",
+  "USER",
+  "USERNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+]);
+/**
+ * Every value of a server entry that must never be echoed: env and header
+ * values and the credentials inside them, and the credentials in command,
+ * args and url. A credential can be wrapped in a scheme ("Bearer X"), a pair
+ * ("Password=X;", "sid=X"), JSON, a URL or an option ("--header=...").
+ */
+function collectSecrets(
+  server: ServerConfig,
+  env: Record<string, string | undefined>,
+  cwd: string,
+  secrets: Set<string>,
+): void {
+  const addOne = (value: string) => {
+    if (value.length < 4) return;
+    secrets.add(value);
+    // The forms a server's own log or a URL in an error message would show.
+    const json = JSON.stringify(value).slice(1, -1);
+    secrets.add(json);
+    secrets.add(
+      json.replace(/[^\0-\x7f]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`),
+    );
+    secrets.add(
+      value.replace(/[&<>"']/g, (ch) => (ch === '"' ? "&quot;" : `&${HTML_ENTITIES[ch]};`)),
+    );
+    for (const encoding of ["base64", "base64url"] as const) {
+      const encoded = Buffer.from(value).toString(encoding);
+      secrets.add(encoded).add(encoded.replace(/=+$/, ""));
+    }
+    try {
+      const encoded = encodeURIComponent(value);
+      secrets.add(encoded).add(new URLSearchParams({ v: value }).toString().slice(2));
+      secrets.add(encoded.replace(/%../g, (escape) => escape.toLowerCase()));
+    } catch {
+      // a lone surrogate has no URL form
+    }
+  };
+  const add = (value: string | undefined) => {
+    if (!value) return;
+    const clean = sanitizeControl(value);
+    addOne(clean);
+    addOne(clean.trim());
+    if (clean.includes("\n")) for (const line of clean.split("\n")) addOne(line.trim());
+  };
+  /** A whole value plus the credentials it wraps. */
+  const addCredential = (value: string, depth = 0) => {
+    add(value);
+    const wrapped =
+      /^(?:Bearer|Basic|Token|Digest|ApiKey)\s+(\S{4,})$/i.exec(value.trim()) ??
+      /^[A-Za-z][\w-]*\s+(\S{8,})$/.exec(value.trim());
+    add(wrapped?.[1]);
+    if (wrapped && /^basic\s/i.test(value.trim())) {
+      const decoded = Buffer.from(wrapped[1] as string, "base64").toString("utf8");
+      add(decoded);
+      add(decoded.slice(decoded.indexOf(":") + 1));
+    }
+    scan(value, depth);
+  };
+  /** Credentials inside a text that is not one itself. */
+  const scan = (text: string, depth = 0) => {
+    if (depth > 4 || text.length > MAX_REDACTED) return;
+    if (/^\s*[{[]/.test(text)) {
+      try {
+        scanJson(JSON.parse(text), "", depth + 1);
+        return;
+      } catch {
+        // not JSON
+      }
+    }
+    addUrlSecrets(text);
+    // "--name=value", "NAME=value", "Header: value"; the value may be another.
+    const pair = /^-{0,2}([A-Za-z][\w.-]*)\s*[=:]\s*(?!\/\/)(\S.*)$/s.exec(text);
+    if (pair) {
+      if (isCredentialName(pair[1] as string)) addCredential(pair[2] as string, depth + 1);
+      else scan(pair[2] as string, depth + 1);
+    }
+    // "Server=x;Password=y", "Token token=y", "sh -c 'x --token y'"
+    const parts = text.split(/[\s;,&]+/).filter(Boolean);
+    if (parts.length > 1) scanWords(parts, depth + 1);
+  };
+  const scanWords = (words: string[], depth = 0) => {
+    words.forEach((word, i) => {
+      scan(word, depth);
+      const flag = /^--?([A-Za-z][\w-]*)$/.exec(word)?.[1];
+      const next = words[i + 1];
+      if (!flag || !next || next.startsWith("-")) return;
+      if (isCredentialName(flag)) addCredential(next, depth + 1);
+      else if (/^(u|user)$/.test(flag) && next.includes(":"))
+        add(next.slice(next.indexOf(":") + 1));
+    });
+  };
+  const scanJson = (value: unknown, key: string, depth: number) => {
+    if (typeof value === "string") {
+      if (isCredentialName(key)) addCredential(value, depth);
+      else scan(value, depth);
+    } else if (typeof value === "object" && value !== null && depth < 20)
+      for (const [k, v] of Object.entries(value))
+        scanJson(v, Array.isArray(value) ? key : k, depth + 1);
+  };
+
+  for (const [name, raw] of [...Object.entries(server.env), ...Object.entries(server.headers)]) {
+    const value = expandEnv(raw, env, cwd);
+    addCredential(value);
+    // Every cookie, whatever its name.
+    if (/cookie/i.test(name))
+      for (const part of value.split(";")) add(part.slice(part.indexOf("=") + 1).trim());
+  }
+  for (const v of [server.command ?? "", server.url ?? "", ...server.args])
+    for (const m of v.matchAll(ENV_REF)) {
+      const name = (m[1] ?? m[3]) as string;
+      if (HOST_VARIABLES.has(name) || PUBLIC_VARIABLES.has(name.toUpperCase())) continue;
+      if (env[name] !== undefined) addCredential(env[name]);
+      else if (m[2] && isCredentialName(name)) addCredential(m[2]);
+    }
+  // Some configurations put the arguments inside "command".
+  scanWords(
+    [...(server.command ?? "").split(/\s+/), ...server.args].map((w) => expandEnv(w, env, cwd)),
+  );
+  if (server.url) addUrlSecrets(expandEnv(server.url, env, cwd));
+
+  function addUrlSecrets(text: string): void {
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return;
+    let u: URL;
+    try {
+      u = new URL(text);
+    } catch {
+      return; // an invalid URL is reported by the per-server checks
+    }
+    for (const part of [u.password, u.username]) {
+      add(part);
+      add(percentDecoded(part));
+    }
+    // What an HTTP client sends for them.
+    if (u.password) addOne(`${percentDecoded(u.username)}:${percentDecoded(u.password)}`);
+    for (const pair of u.search.slice(1).split("&")) {
+      const at = pair.indexOf("=");
+      if (at < 0) continue;
+      const raw = pair.slice(at + 1);
+      if (!isCredentialName(percentDecoded(pair.slice(0, at))) && !looksGenerated(raw)) continue;
+      add(raw);
+      add(percentDecoded(raw.replace(/\+/g, " ")));
+    }
+    for (const segment of u.pathname.split("/")) if (looksGenerated(segment)) add(segment);
+  }
+}
+const HTML_ENTITIES: Record<string, string> = { "&": "amp", "<": "lt", ">": "gt", "'": "#39" };
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -554,7 +771,7 @@ export function expandEnv(
       if (b === undefined && !all.startsWith("${env:") && HOST_VARIABLES.has(name)) {
         if (name === "workspaceFolder" || name === "cwd") return cwd ?? all;
         if (name === "workspaceFolderBasename") return cwd ? path.basename(cwd) : all;
-        if (name === "userHome") return env["HOME"] ?? all;
+        if (name === "userHome") return env["HOME"] ?? env["USERPROFILE"] ?? all;
         if (name === "pathSeparator") return path.sep;
         return all; // host-only value (file, selectedText, ...): leave literal
       }
@@ -567,23 +784,44 @@ export async function resolveExecutable(
   command: string,
   env: Record<string, string | undefined>,
   cwd: string,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<string | undefined> {
-  const candidates: string[] = [];
-  if (command.includes("/") || command.includes("\\")) {
-    candidates.push(path.isAbsolute(command) ? command : path.resolve(cwd, command));
-  } else {
-    const dirs = (env["PATH"] ?? "").split(path.delimiter).filter(Boolean);
-    const exts =
-      process.platform === "win32" ? (env["PATHEXT"] ?? ".EXE;.CMD;.BAT").split(";") : [""];
-    for (const dir of dirs)
-      for (const ext of exts) candidates.push(path.join(dir, command + ext.toLowerCase()));
+  // Windows variable names ignore case ("Path"), entries may be quoted.
+  const variable = (name: string): string | undefined =>
+    env[name] ??
+    (platform === "win32"
+      ? Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1]
+      : undefined);
+  const hasPath = command.includes("/") || command.includes("\\");
+  let suffixes = [""];
+  if (platform === "win32") {
+    const exts = (variable("PATHEXT") ?? ".EXE;.CMD;.BAT")
+      .toLowerCase()
+      .split(";")
+      .map((ext) => ext.trim())
+      .filter(Boolean);
+    // "npx.cmd" is complete as written; "npx" needs an extension, because the
+    // extensionless file next to npx.cmd is a POSIX script.
+    if (!exts.includes(path.extname(command).toLowerCase()))
+      suffixes = hasPath ? [...exts, ""] : exts;
   }
-  for (const c of candidates) {
-    try {
-      await access(c, constants.X_OK);
-      return c;
-    } catch {
-      // try next candidate
+  const bases = hasPath
+    ? [path.resolve(cwd, command)]
+    : (variable("PATH") ?? "")
+        .split(path.delimiter)
+        .map((dir) => (platform === "win32" ? dir.trim().replace(/^"(.*)"$/, "$1") : dir))
+        .filter(Boolean)
+        .map((dir) => path.join(dir, command));
+  for (const base of bases) {
+    for (const suffix of suffixes) {
+      const candidate = base + suffix;
+      try {
+        await access(candidate, constants.X_OK);
+        // A directory also passes X_OK, but it cannot be started.
+        if ((await stat(candidate)).isFile()) return candidate;
+      } catch {
+        // try next candidate
+      }
     }
   }
   return undefined;
@@ -631,7 +869,7 @@ function parseIpv6(host: string): number[] | undefined {
     if (!v4) return undefined;
     tail = [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
     h = h.slice(0, h.length - (v4Tail[1] as string).length);
-    if (h.endsWith(":")) h = h.slice(0, -1);
+    if (h.endsWith(":") && !h.endsWith("::")) h = h.slice(0, -1);
     if (h === "") h = "::";
   }
   const halves = h.split("::");
@@ -654,24 +892,41 @@ function embeddedIpv4(groups: number[], at: number): [number, number, number, nu
   const lo = groups[at + 1] as number;
   return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
 }
+/**
+ * Policy: an IPv6 address is public only inside 2000::/3, the one block IANA
+ * assigns global unicast addresses from, and only when it is not in a
+ * special-purpose block there. Everything else is not public, including
+ * deprecated ranges (fec0::/10 site-local, ::/96 IPv4-compatible) and ranges
+ * nobody has assigned, so a range that is given a local meaning later is
+ * already blocked. Two prefixes outside 2000::/3 lead to IPv4 destinations
+ * and are classified by the address they embed.
+ * https://www.iana.org/assignments/ipv6-address-space
+ * https://www.iana.org/assignments/iana-ipv6-special-registry
+ */
 function isPrivateIpv6(groups: number[]): boolean {
   const g = groups;
   const is = (...prefix: number[]) => prefix.every((v, i) => g[i] === v);
-  if (g.every((v) => v === 0)) return true; // :: unspecified
-  if (is(0, 0, 0, 0, 0, 0, 0, 1)) return true; // ::1 loopback
-  // IPv4-mapped / NAT64 / 6to4: classify by the embedded IPv4 address.
-  if (is(0, 0, 0, 0, 0, 0xffff)) return isPrivateIpv4(embeddedIpv4(g, 6));
-  if (is(0x64, 0xff9b, 0, 0, 0, 0)) return isPrivateIpv4(embeddedIpv4(g, 6));
-  if (is(0x64, 0xff9b, 0x1)) return true; // local-use NAT64 64:ff9b:1::/48
-  if ((g[0] as number) === 0x2002) return isPrivateIpv4(embeddedIpv4(g, 1)); // 6to4
-  if ((g[0] as number) === 0x2001 && (g[1] as number) === 0x0000) return true; // Teredo
-  if ((g[0] as number) === 0x2001 && (g[1] as number) === 0x0db8) return true; // documentation
-  if ((g[0] as number) === 0x2001 && ((g[1] as number) & 0xfff0) === 0x0010) return true; // ORCHID
-  if ((g[0] as number) === 0x2001 && ((g[1] as number) & 0xfff0) === 0x0020) return true; // ORCHIDv2
-  if (is(0x0100, 0, 0, 0)) return true; // 100::/64 discard
-  if (((g[0] as number) & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
-  if (((g[0] as number) & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if (((g[0] as number) & 0xff00) === 0xff00) return true; // multicast
+  const g0 = g[0] as number;
+  const g1 = g[1] as number;
+  if (is(0, 0, 0, 0, 0, 0xffff)) return isPrivateIpv4(embeddedIpv4(g, 6)); // IPv4-mapped
+  if (is(0x64, 0xff9b, 0, 0, 0, 0)) return isPrivateIpv4(embeddedIpv4(g, 6)); // NAT64
+  // 2d00:: to 3fff:: is reserved: IANA has assigned nothing there.
+  if (g0 < 0x2000 || g0 > 0x2cff) return true;
+  if (g0 === 0x2002) return isPrivateIpv4(embeddedIpv4(g, 1)); // 6to4
+  if (g0 === 0x2001 && g1 < 0x0200) {
+    // 2001::/23 is not globally reachable except for these entries. ORCHIDv2
+    // (2001:20::/28) is left out on purpose: its addresses are identifiers,
+    // nothing can be reached at them. So is Teredo (2001::/32).
+    return !(
+      (is(0x2001, 1, 0, 0, 0, 0, 0) && [1, 2, 3].includes(g[7] as number)) || // anycast services
+      g1 === 0x0003 || // AMT
+      is(0x2001, 4, 0x0112) || // AS112
+      (g1 & 0xfff0) === 0x0030 // drone remote ID
+    );
+  }
+  if (is(0x2001, 0x0db8)) return true; // documentation
+  // ISATAP: the last 32 bits are the IPv4 address of the host.
+  if ((g[4] === 0 || g[4] === 0x200) && g[5] === 0x5efe) return isPrivateIpv4(embeddedIpv4(g, 6));
   return false;
 }
 /**
@@ -756,16 +1011,21 @@ const DISCOVERY = [
   "mcp.json",
 ];
 
-async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+async function withTimeout<T>(p: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
   const timeout = new Promise<never>((_res, rej) => {
     // Clamp: setTimeout overflows above 2^31-1 and would fire immediately.
     timer = setTimeout(() => rej(new Error("__timeout__")), Math.min(ms, 2147483647));
+    onAbort = () => rej(new Error("__aborted__"));
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
   });
   try {
     return await Promise.race([p, timeout]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
 }
 /** Resolve after ms at the latest, whatever p does; never rejects. */
@@ -782,96 +1042,6 @@ async function bounded(p: Promise<unknown>, ms: number): Promise<void> {
     if (timer) clearTimeout(timer);
   }
 }
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-async function descendantPids(root: number): Promise<number[]> {
-  const parentOf = new Map<number, number>();
-  try {
-    // Linux: read ppid from /proc without spawning anything.
-    for (const entry of await readdir("/proc")) {
-      if (!/^\d+$/.test(entry)) continue;
-      try {
-        const statText = await readFile(`/proc/${entry}/stat`, "utf8");
-        // comm may contain spaces/parens; fields after the last ") " are
-        // state, ppid, ...
-        const rest = statText.slice(statText.lastIndexOf(") ") + 2).split(" ");
-        parentOf.set(Number(entry), Number(rest[1]));
-      } catch {
-        // process vanished mid-scan
-      }
-    }
-  } catch {
-    // Not Linux: fall back to ps (POSIX). Windows uses taskkill /T instead.
-    if (process.platform === "win32") return [];
-    const out = await new Promise<string>((resolve) => {
-      execFile("ps", ["-eo", "pid=,ppid="], (err, stdout) => resolve(err ? "" : stdout));
-    });
-    for (const line of out.split("\n")) {
-      const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
-      if (m) parentOf.set(Number(m[1]), Number(m[2]));
-    }
-  }
-  const found: number[] = [];
-  const queue = [root];
-  while (queue.length > 0) {
-    const current = queue.shift() as number;
-    for (const [pid, ppid] of parentOf) {
-      if (ppid === current && pid !== root && !found.includes(pid)) {
-        found.push(pid);
-        queue.push(pid);
-      }
-    }
-  }
-  return found;
-}
-/**
- * Kill a spawned server and every descendant it launched (npx wrappers,
- * grandchildren holding the stdio pipes). The descendant list is captured
- * before anything dies, because a dead parent reparents its children and
- * breaks the chain. SIGTERM first, SIGKILL for survivors; total time is
- * capped well under a second so cleanup cannot stretch the probe timeout
- * by the SDK transport's multi-second close waits.
- */
-async function killProcessTree(root: number): Promise<void> {
-  if (process.platform === "win32") {
-    await bounded(
-      new Promise<void>((resolve) => {
-        execFile("taskkill", ["/PID", String(root), "/T", "/F"], () => resolve());
-      }),
-      1000,
-    );
-    return;
-  }
-  const targets = [...(await descendantPids(root)), root];
-  for (const pid of targets) {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      // already gone
-    }
-  }
-  const deadline = Date.now() + 300;
-  while (Date.now() < deadline && targets.some(pidAlive))
-    await new Promise((res) => setTimeout(res, 20));
-  for (const pid of targets) {
-    if (!pidAlive(pid)) continue;
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // already gone
-    }
-  }
-  const killDeadline = Date.now() + 300;
-  while (Date.now() < killDeadline && targets.some(pidAlive))
-    await new Promise((res) => setTimeout(res, 20));
-}
-
 function httpStatusOf(err: unknown): number | undefined {
   if (typeof err === "object" && err !== null) {
     const e = err as { status?: unknown; data?: { status?: unknown }; name?: unknown };
@@ -893,6 +1063,7 @@ async function probeServer(
     cwd: string;
     secrets: Set<string>;
     verbose: boolean;
+    signal?: AbortSignal;
     resolveHost?: (hostname: string) => Promise<string[]>;
   },
   checks: CheckLine[],
@@ -903,12 +1074,20 @@ async function probeServer(
   const client = new Client({ name: TOOL_NAME, version: VERSION }, { logger: {} });
   let transport: StdioClientTransport | StreamableHTTPClientTransport | undefined;
   let stderrTail = "";
+  let stderrCut = false;
+  // Keeps a character whole when its bytes arrive in two chunks.
+  const decoder = new StringDecoder("utf8");
   let probeFailed = false;
+  let processes: ServerProcesses | undefined;
   try {
     if (server.transport === "stdio") {
       const expandedEnv: Record<string, string> = { ...getDefaultEnvironment() };
       for (const [k, v] of Object.entries(server.env))
         expandedEnv[k] = expandEnv(v, opts.env, opts.cwd);
+      processes = new ServerProcesses(() =>
+        transport instanceof StdioClientTransport ? transport.pid : null,
+      );
+      expandedEnv[PROBE_MARKER] = processes.id;
       transport = new StdioClientTransport({
         command: expandEnv(server.command as string, opts.env, opts.cwd),
         args: server.args.map((a) => expandEnv(a, opts.env, opts.cwd)),
@@ -918,14 +1097,34 @@ async function probeServer(
         maxBufferSize: 1024 * 1024,
       });
       transport.stderr?.on("data", (chunk: Buffer) => {
-        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4096);
+        const all = stderrTail + decoder.write(chunk);
+        if (all.length > 4096) stderrCut = true;
+        stderrTail = all.slice(-4096);
       });
     } else {
       const url = new URL(expandEnv(server.url as string, opts.env, opts.cwd));
-      const verdict = await validateHttpDestination(url, {
-        allowLocal: opts.allowLocal,
-        ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
-      });
+      let verdict: DestinationVerdict;
+      try {
+        verdict = await withTimeout(
+          validateHttpDestination(url, {
+            allowLocal: opts.allowLocal,
+            ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
+          }),
+          opts.timeoutMs,
+          opts.signal,
+        );
+      } catch {
+        if (opts.signal?.aborted) {
+          checks.push({ server: server.name, label: "MCP initialization", status: "skip" });
+          checks.push({ server: server.name, label: "Tools listed", status: "skip" });
+          return;
+        }
+        verdict = {
+          ok: false,
+          reason: "dns-failed",
+          detail: `${url.hostname}: lookup timed out after ${opts.timeoutMs}ms`,
+        };
+      }
       if (!verdict.ok) {
         probeFailed = verdict.reason === "dns-failed";
         findings.push(
@@ -955,12 +1154,32 @@ async function probeServer(
       transport = new StreamableHTTPClientTransport(url, { requestInit: { headers } });
     }
     try {
-      await withTimeout(client.connect(transport), opts.timeoutMs);
+      const connecting = client.connect(transport);
+      processes?.capture();
+      await withTimeout(connecting, opts.timeoutMs, opts.signal);
     } catch (err) {
       probeFailed = true;
+      if (opts.signal?.aborted) {
+        checks.push({ server: server.name, label: "MCP initialization", status: "skip" });
+        checks.push({ server: server.name, label: "Tools listed", status: "skip" });
+        return;
+      }
       const isTimeout = err instanceof Error && err.message === "__timeout__";
       const status = httpStatusOf(err);
-      const stderrDetail = sanitizeControl(stderrTail).trim().split("\n").slice(-2).join(" ");
+      // When the 4 KiB cap cut the output, its first line may start in the
+      // middle of a secret, which no exact match would catch: drop that line.
+      // Redact before picking lines so multi-line secrets still match.
+      const cut = stderrTail.indexOf("\n");
+      const stderrText = !stderrCut ? stderrTail : cut < 0 ? "" : stderrTail.slice(cut + 1);
+      const stderrDetail = stderrText
+        ? redactSecrets(dropPartialSecret(stderrText, opts.secrets), opts.secrets)
+            .trim()
+            .split("\n")
+            .slice(-2)
+            .join(" ")
+        : stderrCut
+          ? "(stderr omitted: one line longer than 4 KiB)"
+          : "";
       // A remote server's error body is untrusted content (HTML pages,
       // arbitrary text): only the HTTP status is reported unless --verbose.
       const remote = server.transport !== "stdio";
@@ -994,10 +1213,14 @@ async function probeServer(
       return;
     }
     try {
-      const { tools } = await withTimeout(client.listTools(), opts.timeoutMs);
+      const { tools } = await withTimeout(client.listTools(), opts.timeoutMs, opts.signal);
       checks.push({ server: server.name, label: `Tools listed (${tools.length})`, status: "pass" });
     } catch (err) {
       probeFailed = true;
+      if (opts.signal?.aborted) {
+        checks.push({ server: server.name, label: "Tools listed", status: "skip" });
+        return;
+      }
       const status = httpStatusOf(err);
       findings.push(
         finding(
@@ -1009,17 +1232,21 @@ async function probeServer(
       checks.push({ server: server.name, label: "Tools listed", status: "fail" });
     }
   } finally {
-    const pid = transport instanceof StdioClientTransport ? transport.pid : null;
-    if (probeFailed && pid !== null) {
-      // Failed/hung server: kill the whole tree now instead of waiting out
-      // the SDK transport's multi-second close escalation.
-      await killProcessTree(pid);
-      await bounded(client.close(), 300);
-      await bounded(transport?.close() ?? Promise.resolve(), 300);
-    } else {
-      await bounded(client.close(), 500);
-      await bounded(transport?.close() ?? Promise.resolve(), 500);
-      if (pid !== null && pidAlive(pid)) await killProcessTree(pid);
+    try {
+      if (probeFailed) {
+        // Failed or hung server: end the whole tree now instead of waiting
+        // out the SDK transport's multi-second close escalation.
+        await processes?.terminate();
+        await bounded(client.close(), 300);
+        await bounded(transport?.close() ?? Promise.resolve(), 300);
+      } else {
+        processes?.hasSurvivors(); // sample the tree while the server is its root
+        await bounded(client.close(), 500);
+        await bounded(transport?.close() ?? Promise.resolve(), 500);
+        if (processes?.hasSurvivors()) await processes.terminate();
+      }
+    } finally {
+      processes?.dispose();
     }
   }
 }
@@ -1064,7 +1291,10 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
         .map((c) => c.server),
     ).size;
   const finish = (format: string, servers: string[]): CheckResult => {
-    const clean = (s: string) => redactSecrets(s, secrets);
+    // One line each: a newline in a server name or an error message could
+    // otherwise add fake "[PASS]" lines to the report, and so could a run of
+    // spaces that the terminal wraps.
+    const clean = (s: string) => redactSecrets(s, secrets).replace(/\s+/g, " ");
     return {
       tool: TOOL_NAME,
       version: VERSION,
@@ -1177,17 +1407,7 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
     status: parsed.findings.length === 0 ? "pass" : "fail",
   });
   for (const server of parsed.servers) {
-    for (const v of Object.values(server.env)) secrets.add(expandEnv(v, env, cwd));
-    for (const v of Object.values(server.headers)) secrets.add(expandEnv(v, env, cwd));
-    if (server.url) {
-      try {
-        const u = new URL(expandEnv(server.url, env, cwd));
-        if (u.password) secrets.add(decodeURIComponent(u.password));
-        if (u.username) secrets.add(decodeURIComponent(u.username));
-      } catch {
-        // invalid URL is reported in the per-server checks below
-      }
-    }
+    collectSecrets(server, env, cwd, secrets);
   }
   enabledServers = parsed.servers.filter((s) => !s.disabled).length;
   if (connection === "not-authorized" && enabledServers > 0) {
@@ -1285,7 +1505,7 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
       checks.push({ server: server.name, label: "Tools listed", status: "skip" });
       continue;
     }
-    if (!staticOk || destinationBlocked || connection !== "authorized") {
+    if (!staticOk || destinationBlocked || connection !== "authorized" || options.signal?.aborted) {
       checks.push({ server: server.name, label: "MCP initialization", status: "skip" });
       checks.push({ server: server.name, label: "Tools listed", status: "skip" });
       continue;
@@ -1300,11 +1520,16 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
         secrets,
         verbose: options.verbose ?? false,
         ...(options.resolveHost ? { resolveHost: options.resolveHost } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
       },
       checks,
       findings,
     );
   }
+  if (options.signal?.aborted)
+    notes.push(
+      "The check was interrupted: connectivity was not verified for the remaining servers.",
+    );
   if (options.strict) for (const f of findings) if (f.severity === "warning") f.severity = "error";
   return finish(
     parsed.format,

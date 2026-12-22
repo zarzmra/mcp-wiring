@@ -6,7 +6,6 @@
  * package.json#bin. Calling the exported main() explicitly avoids relying on
  * argv[1] resolving to dist/cli.js through that shim or symlink.
  */
-import process from "node:process";
-import { main } from "../dist/cli.js";
+import { exitWith, main } from "../dist/cli.js";
 
-process.exitCode = await main();
+exitWith(await main());

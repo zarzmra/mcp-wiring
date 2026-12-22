@@ -6,6 +6,45 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.1] - not published yet
 
+### Security
+
+- Secrets are now also redacted when they reach the server through `args`,
+  `command` or `url` (`${VAR}` references, the value after a flag such as
+  `--api-key`, credential-named query parameters), when a header credential is
+  echoed without its `Bearer`-style scheme, when one secret is a prefix of
+  another, and when a secret spans several lines.
+- A secret cut in half by the 4 KiB stderr cap no longer leaks its second half.
+- SIGINT, SIGTERM and SIGHUP stop the server being probed, with its whole
+  process tree, before the CLI exits (130, 143, 129). It used to be orphaned.
+- IPv6 destinations follow an explicit policy: only `2000::` to `2cff::`,
+  the part of `2000::/3` that IANA has not reserved, minus its special-purpose
+  blocks is public. Newly blocked: `fec0::/10`, `::/96`,
+  `2001:2::/48` and the rest of `2001::/23` without a globally reachable entry,
+  `3fff::/20`, `5f00::/16`, `100:0:0:1::/64` and all unassigned ranges.
+- Secrets are also redacted when echoed URL-encoded, JSON-escaped or in base64,
+  when a character is split between two stderr chunks, and when the password
+  of a `Basic` header appears decoded.
+- Processes that a server started are terminated whatever the result of the
+  probe, also when the server crashed or answered with an error first (Linux
+  and macOS). A second signal during the cleanup kills them at once.
+- Secrets are redacted in a `command` that holds its arguments, in
+  `--flag=value` and `NAME=value` arguments, in the default of a `${VAR:-...}`
+  reference, when an environment value is printed trimmed or without its
+  `Bearer` scheme, when only the password of a URL is printed, and when a
+  timeout cuts the output in the middle of one.
+- Line breaks in server names and error messages can no longer add fake
+  `[PASS]` lines to the report.
+- Server text can no longer block the CLI, and with it `--timeout` and Ctrl+C:
+  redaction takes linear time and long texts are cut.
+- A program that gets the pid of an ended server is never signalled.
+- Credentials inside JSON values, connection strings, cookies, `--header=` and
+  `--env=` options and shell commands are redacted when printed alone.
+- SIGQUIT stops the server too (exit 131).
+
+### Added
+
+- `CheckOptions.signal` (`AbortSignal`) to interrupt a check from the API.
+
 ### Changed
 
 - `bin` points to a dedicated entry file, `bin/mcp-wiring.js`, that calls the
@@ -16,6 +55,12 @@ All notable changes to this project will be documented in this file.
 
 - CI: README formatting, and an ESLint `no-undef` error in
   `bin/mcp-wiring.js` that the formatting failure was hiding.
+- Windows: a command written with its extension (`npx.cmd`, `node.exe`) is no
+  longer reported as MCP005, a path without extension is resolved through
+  `PATHEXT`, and `${userHome}` falls back to `USERPROFILE`.
+- `--timeout` and Ctrl+C apply to the DNS lookup too.
+- Windows: `Path` in any case, quoted `PATH` entries and spaces in `PATHEXT`.
+- A directory is no longer accepted as an executable.
 - README states the version that is actually published on npm.
 
 ### CI

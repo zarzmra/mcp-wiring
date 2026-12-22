@@ -2,6 +2,7 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
+import { terminateActiveServers } from "./processes.js";
 import { TOOL_NAME, VERSION, checkConfig, exitCodeFor, explain, formatTerminal } from "./index.js";
 
 export function createProgram(): Command {
@@ -56,14 +57,45 @@ unless you pass --connect. On projects you do not trust, use --no-connect.`,
           process.exitCode = 2;
           return;
         }
+        // Without this, a signal ends the CLI and leaves the server it started
+        // running. The first signal cleans up; a second one kills at once.
+        const controller = new AbortController();
+        let interrupted = 0;
+        const handlers = (
+          [
+            ["SIGINT", 130],
+            ["SIGTERM", 143],
+            ["SIGHUP", 129],
+            ["SIGQUIT", 131],
+          ] as const
+        )
+          .filter(([signal]) => signal !== "SIGQUIT" || process.platform !== "win32")
+          .map(([signal, code]) => {
+            const handler = () => {
+              if (interrupted) {
+                terminateActiveServers();
+                process.exit(interrupted);
+              }
+              interrupted = code;
+              controller.abort();
+            };
+            process.on(signal, handler);
+            return () => process.removeListener(signal, handler);
+          });
         const result = await checkConfig({
+          signal: controller.signal,
           ...(opts.config ? { configPath: opts.config } : {}),
           timeoutMs,
           strict: opts.strict ?? false,
           allowLocal: opts.allowLocal ?? false,
           ...(opts.connect !== undefined ? { connect: opts.connect } : {}),
           verbose: opts.verbose ?? false,
-        });
+        }).finally(() => handlers.forEach((remove) => remove()));
+        if (interrupted) {
+          console.error("Interrupted: the server being probed was stopped.");
+          process.exitCode = interrupted;
+          return;
+        }
         if (opts.format === "json") console.log(JSON.stringify(result, null, 2));
         else
           console.log(
@@ -92,7 +124,7 @@ unless you pass --connect. On projects you do not trust, use --no-connect.`,
 
 /**
  * Run the CLI and return its exit code: 0 success/help/version, 1 diagnostic
- * errors, 2 invalid usage. Commander reports usage errors (unknown
+ * errors, 2 invalid usage, 128+N when interrupted by signal N. Commander reports usage errors (unknown
  * option/command, missing argument) with exit code 1 by default; they are
  * remapped to 2 here so CI can tell "you called it wrong" from "your MCP
  * configuration is broken".
@@ -134,6 +166,13 @@ export function isEntryPoint(argv1: string | undefined = process.argv[1]): boole
   }
 }
 
-if (isEntryPoint()) {
-  process.exitCode = await main();
+/**
+ * Set the exit code and leave once the output is flushed. A DNS lookup that
+ * was given up on cannot be cancelled and would keep the process waiting.
+ */
+export function exitWith(code: number): void {
+  process.exitCode = code;
+  process.stdout.write("", () => process.stderr.write("", () => process.exit(code)));
 }
+
+if (isEntryPoint()) exitWith(await main());
