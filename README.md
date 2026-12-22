@@ -1,4 +1,5 @@
 # mcp-wiring
+
 [![License:MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6.svg)](https://www.typescriptlang.org/)
 
 Diagnose MCP server configuration, startup, and protocol connectivity issues from your terminal.
@@ -45,11 +46,21 @@ npx --yes @zarzmra/mcp-wiring explain MCP005
 `npx` downloads the published package into npm's cache and executes its
 `mcp-wiring` command.
 
-The npm executable fix is prepared for the upcoming `0.1.1` release. The
-currently published npm version `0.1.0` does not include it.
+### Published version
 
-Published package: [@zarzmra/mcp-wiring](https://www.npmjs.com/package/@zarzmra/mcp-wiring)
-(version `0.1.0`).
+| Where                 | Version                                    |
+| --------------------- | ------------------------------------------ |
+| npm (`latest`)        | `0.1.0`, published 2026-12-21              |
+| `package.json` (main) | `0.1.1`, not published to npm at this time |
+
+Check the registry for the current value: `npm view @zarzmra/mcp-wiring version`.
+
+`0.1.0` has every command and option documented here. `0.1.1` only changes how
+the executable is declared: `bin` points to a dedicated entry file
+(`bin/mcp-wiring.js`) instead of `dist/cli.js`, so startup no longer depends on
+how npm links or wraps that file.
+
+Package page: [@zarzmra/mcp-wiring](https://www.npmjs.com/package/@zarzmra/mcp-wiring).
 
 ## Quick start
 
