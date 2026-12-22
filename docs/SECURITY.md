@@ -26,11 +26,20 @@
   process tree is terminated (SIGTERM, then SIGKILL for survivors), so
   wrapper processes (npx) and grandchildren holding the stdio pipes do not
   outlive the probe; cleanup time is bounded well under a second.
-- stderr is capped to a 4 KiB tail. Terminal and JSON output are redacted:
+- SIGINT, SIGTERM and SIGHUP stop the server being probed and its process tree
+  before the CLI exits. SIGKILL cannot be handled, and on Windows only Ctrl+C
+  is: a server can outlive a CLI that was killed that way.
+- stderr is capped to a 4 KiB tail; when the cap cuts a line, that line is
+  dropped, because it could start in the middle of a secret. Terminal and JSON output are redacted:
   Authorization schemes (Bearer/Basic/...), JWTs, URL userinfo, sensitive
   `KEY=value` pairs (including names like `MY_CREDENTIAL`), common provider
   token prefixes, and the exact env/header/URL-credential values from the
-  configuration itself. Only missing variable names are reported.
+  configuration itself, including environment values referenced from `args`,
+  `command` or `url` and the value after a credential flag. Only missing
+  variable names are reported. Known limits: values shorter than 4 characters
+  are not matched, and a secret written as a plain positional argument or
+  transformed by the server (encoded, split) cannot be recognized. Review
+  output before sharing it.
 - SDK diagnostics are discarded, so nothing contaminates stdout; with
   `--format json`, stdout is exactly one JSON document.
 - HTTP probing only uses URLs from the configuration. Private/local

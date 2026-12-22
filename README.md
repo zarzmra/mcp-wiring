@@ -55,10 +55,10 @@ npx --yes @zarzmra/mcp-wiring explain MCP005
 
 Check the registry for the current value: `npm view @zarzmra/mcp-wiring version`.
 
-`0.1.0` has every command and option documented here. `0.1.1` only changes how
-the executable is declared: `bin` points to a dedicated entry file
-(`bin/mcp-wiring.js`) instead of `dist/cli.js`, so startup no longer depends on
-how npm links or wraps that file.
+`0.1.0` has every command and option documented here. `0.1.1` declares a
+dedicated executable file (`bin/mcp-wiring.js`), closes several gaps in secret
+redaction, and stops the probed server when the CLI is interrupted; see
+`CHANGELOG.md`.
 
 Package page: [@zarzmra/mcp-wiring](https://www.npmjs.com/package/@zarzmra/mcp-wiring).
 
@@ -100,7 +100,9 @@ summary prints `Connectivity verified for all N enabled server(s)` or
 (`authorized`, `not-authorized`, `disabled`), `summary.connectivity` and
 `notes`.
 
-Exit codes: `0` no errors, `1` diagnostic errors found, `2` invalid CLI usage.
+Exit codes: `0` no errors, `1` diagnostic errors found, `2` invalid CLI usage,
+`130`/`143`/`129` interrupted by SIGINT/SIGTERM/SIGHUP (the server being probed is
+stopped first).
 A server that was not probed (not authorized, `--no-connect`, a blocked
 private destination with MCP011, or SSE with MCP012) does not fail the run on
 its own: those are warnings, and connectivity is reported as not verified.

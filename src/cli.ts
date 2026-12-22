@@ -56,14 +56,38 @@ unless you pass --connect. On projects you do not trust, use --no-connect.`,
           process.exitCode = 2;
           return;
         }
+        // Without this, a signal ends the CLI and leaves the server it started
+        // running. A second signal gets the default behavior (immediate exit).
+        const controller = new AbortController();
+        let interrupted = 0;
+        const handlers = (
+          [
+            ["SIGINT", 130],
+            ["SIGTERM", 143],
+            ["SIGHUP", 129],
+          ] as const
+        ).map(([signal, code]) => {
+          const handler = () => {
+            interrupted = code;
+            controller.abort();
+          };
+          process.once(signal, handler);
+          return () => process.removeListener(signal, handler);
+        });
         const result = await checkConfig({
+          signal: controller.signal,
           ...(opts.config ? { configPath: opts.config } : {}),
           timeoutMs,
           strict: opts.strict ?? false,
           allowLocal: opts.allowLocal ?? false,
           ...(opts.connect !== undefined ? { connect: opts.connect } : {}),
           verbose: opts.verbose ?? false,
-        });
+        }).finally(() => handlers.forEach((remove) => remove()));
+        if (interrupted) {
+          console.error("Interrupted: the server being probed was stopped.");
+          process.exitCode = interrupted;
+          return;
+        }
         if (opts.format === "json") console.log(JSON.stringify(result, null, 2));
         else
           console.log(
@@ -92,7 +116,7 @@ unless you pass --connect. On projects you do not trust, use --no-connect.`,
 
 /**
  * Run the CLI and return its exit code: 0 success/help/version, 1 diagnostic
- * errors, 2 invalid usage. Commander reports usage errors (unknown
+ * errors, 2 invalid usage, 128+N when interrupted by signal N. Commander reports usage errors (unknown
  * option/command, missing argument) with exit code 1 by default; they are
  * remapped to 2 here so CI can tell "you called it wrong" from "your MCP
  * configuration is broken".

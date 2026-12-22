@@ -6,6 +6,23 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.1] - not published yet
 
+### Security
+
+- Secrets are now also redacted when they reach the server through `args`,
+  `command` or `url` (`${VAR}` references, the value after a flag such as
+  `--api-key`, credential-named query parameters), when a header credential is
+  echoed without its `Bearer`-style scheme, when one secret is a prefix of
+  another, and when a secret spans several lines.
+- A secret cut in half by the 4 KiB stderr cap no longer leaks its second half.
+- SIGINT, SIGTERM and SIGHUP stop the server being probed, with its whole
+  process tree, before the CLI exits (130, 143, 129). It used to be orphaned.
+- IPv4-compatible IPv6 addresses (`::a.b.c.d`) are classified by the IPv4
+  address they embed.
+
+### Added
+
+- `CheckOptions.signal` (`AbortSignal`) to interrupt a check from the API.
+
 ### Changed
 
 - `bin` points to a dedicated entry file, `bin/mcp-wiring.js`, that calls the
@@ -16,6 +33,10 @@ All notable changes to this project will be documented in this file.
 
 - CI: README formatting, and an ESLint `no-undef` error in
   `bin/mcp-wiring.js` that the formatting failure was hiding.
+- Windows: a command written with its extension (`npx.cmd`, `node.exe`) is no
+  longer reported as MCP005, a path without extension is resolved through
+  `PATHEXT`, and `${userHome}` falls back to `USERPROFILE`.
+- A directory is no longer accepted as an executable.
 - README states the version that is actually published on npm.
 
 ### CI

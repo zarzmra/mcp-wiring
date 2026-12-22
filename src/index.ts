@@ -195,6 +195,11 @@ export interface CheckOptions {
   verbose?: boolean;
   env?: Record<string, string | undefined>;
   /**
+   * Abort to stop early: the server being probed is terminated with its whole
+   * process tree and the remaining servers are not started.
+   */
+  signal?: AbortSignal;
+  /**
    * Resolver used for the DNS private-address check before probing an HTTP
    * hostname. Injectable for tests; defaults to the system resolver
    * (dns.lookup with all addresses). Must return every A/AAAA address.
@@ -282,10 +287,74 @@ export function redactSecrets(text: string, secrets: Iterable<string>): string {
   // Sanitize first: a secret split by control sequences ("sec\x1b[0mret")
   // must still match the exact value once the sequences are removed.
   let out = sanitizeControl(text);
-  for (const secret of secrets) {
+  // Longest first: replacing "abcd" before "abcdefgh" would break the longer
+  // match and leave "efgh" visible.
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
     if (secret.length >= 4) out = out.split(secret).join("[REDACTED]");
   }
   return redact(out);
+}
+const SENSITIVE_NAME = new RegExp(SENSITIVE_KEY, "i");
+/** Variables that describe the machine; hiding them only makes output unreadable. */
+const PUBLIC_VARIABLES = new Set([
+  "HOME",
+  "USERPROFILE",
+  "PATH",
+  "PWD",
+  "USER",
+  "USERNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+]);
+/**
+ * Every value of a server entry that must never be echoed: env and header
+ * values (also without their "Bearer " style scheme), URL credentials and
+ * credential-named query parameters, the value after a credential flag
+ * (--api-key VALUE) and environment values referenced from command, args or
+ * url. Multi-line values are also added line by line.
+ */
+function collectSecrets(
+  server: ServerConfig,
+  env: Record<string, string | undefined>,
+  cwd: string,
+  secrets: Set<string>,
+): void {
+  const add = (value: string | undefined) => {
+    if (!value) return;
+    const clean = sanitizeControl(value);
+    secrets.add(clean);
+    const lines = clean.split("\n");
+    if (lines.length > 1)
+      for (const line of lines) if (line.trim().length >= 8) secrets.add(line.trim());
+  };
+  for (const v of Object.values(server.env)) add(expandEnv(v, env, cwd));
+  for (const v of Object.values(server.headers)) {
+    const value = expandEnv(v, env, cwd);
+    add(value);
+    add(/^[A-Za-z][\w-]*\s+(\S{8,})$/.exec(value.trim())?.[1]);
+  }
+  for (const v of [server.command ?? "", server.url ?? "", ...server.args])
+    for (const ref of envRefs(v))
+      if (!ref.host && !PUBLIC_VARIABLES.has(ref.name.toUpperCase())) add(env[ref.name]);
+  server.args.forEach((arg, i) => {
+    const next = server.args[i + 1];
+    if (/^--?[\w-]+$/.test(arg) && SENSITIVE_NAME.test(arg) && next && !next.startsWith("-"))
+      add(expandEnv(next, env, cwd));
+  });
+  if (server.url) {
+    try {
+      const u = new URL(expandEnv(server.url, env, cwd));
+      for (const [name, value] of u.searchParams)
+        if (SENSITIVE_NAME.test(name) || /^key$/i.test(name)) add(value);
+      for (const part of [u.password, u.username]) {
+        add(part);
+        add(decodeURIComponent(part));
+      }
+    } catch {
+      // an invalid URL is reported by the per-server checks
+    }
+  }
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -554,7 +623,7 @@ export function expandEnv(
       if (b === undefined && !all.startsWith("${env:") && HOST_VARIABLES.has(name)) {
         if (name === "workspaceFolder" || name === "cwd") return cwd ?? all;
         if (name === "workspaceFolderBasename") return cwd ? path.basename(cwd) : all;
-        if (name === "userHome") return env["HOME"] ?? all;
+        if (name === "userHome") return env["HOME"] ?? env["USERPROFILE"] ?? all;
         if (name === "pathSeparator") return path.sep;
         return all; // host-only value (file, selectedText, ...): leave literal
       }
@@ -567,23 +636,33 @@ export async function resolveExecutable(
   command: string,
   env: Record<string, string | undefined>,
   cwd: string,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<string | undefined> {
-  const candidates: string[] = [];
-  if (command.includes("/") || command.includes("\\")) {
-    candidates.push(path.isAbsolute(command) ? command : path.resolve(cwd, command));
-  } else {
-    const dirs = (env["PATH"] ?? "").split(path.delimiter).filter(Boolean);
-    const exts =
-      process.platform === "win32" ? (env["PATHEXT"] ?? ".EXE;.CMD;.BAT").split(";") : [""];
-    for (const dir of dirs)
-      for (const ext of exts) candidates.push(path.join(dir, command + ext.toLowerCase()));
+  const hasPath = command.includes("/") || command.includes("\\");
+  let suffixes = [""];
+  if (platform === "win32") {
+    const exts = (env["PATHEXT"] ?? ".EXE;.CMD;.BAT").toLowerCase().split(";").filter(Boolean);
+    // "npx.cmd" is complete as written; "npx" needs an extension, because the
+    // extensionless file next to npx.cmd is a POSIX script.
+    if (!exts.includes(path.extname(command).toLowerCase()))
+      suffixes = hasPath ? [...exts, ""] : exts;
   }
-  for (const c of candidates) {
-    try {
-      await access(c, constants.X_OK);
-      return c;
-    } catch {
-      // try next candidate
+  const bases = hasPath
+    ? [path.resolve(cwd, command)]
+    : (env["PATH"] ?? "")
+        .split(path.delimiter)
+        .filter(Boolean)
+        .map((dir) => path.join(dir, command));
+  for (const base of bases) {
+    for (const suffix of suffixes) {
+      const candidate = base + suffix;
+      try {
+        await access(candidate, constants.X_OK);
+        // A directory also passes X_OK, but it cannot be started.
+        if ((await stat(candidate)).isFile()) return candidate;
+      } catch {
+        // try next candidate
+      }
     }
   }
   return undefined;
@@ -659,6 +738,7 @@ function isPrivateIpv6(groups: number[]): boolean {
   const is = (...prefix: number[]) => prefix.every((v, i) => g[i] === v);
   if (g.every((v) => v === 0)) return true; // :: unspecified
   if (is(0, 0, 0, 0, 0, 0, 0, 1)) return true; // ::1 loopback
+  if (is(0, 0, 0, 0, 0, 0)) return isPrivateIpv4(embeddedIpv4(g, 6)); // IPv4-compatible (deprecated)
   // IPv4-mapped / NAT64 / 6to4: classify by the embedded IPv4 address.
   if (is(0, 0, 0, 0, 0, 0xffff)) return isPrivateIpv4(embeddedIpv4(g, 6));
   if (is(0x64, 0xff9b, 0, 0, 0, 0)) return isPrivateIpv4(embeddedIpv4(g, 6));
@@ -756,16 +836,21 @@ const DISCOVERY = [
   "mcp.json",
 ];
 
-async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+async function withTimeout<T>(p: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
   const timeout = new Promise<never>((_res, rej) => {
     // Clamp: setTimeout overflows above 2^31-1 and would fire immediately.
     timer = setTimeout(() => rej(new Error("__timeout__")), Math.min(ms, 2147483647));
+    onAbort = () => rej(new Error("__aborted__"));
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
   });
   try {
     return await Promise.race([p, timeout]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
 }
 /** Resolve after ms at the latest, whatever p does; never rejects. */
@@ -893,6 +978,7 @@ async function probeServer(
     cwd: string;
     secrets: Set<string>;
     verbose: boolean;
+    signal?: AbortSignal;
     resolveHost?: (hostname: string) => Promise<string[]>;
   },
   checks: CheckLine[],
@@ -903,6 +989,7 @@ async function probeServer(
   const client = new Client({ name: TOOL_NAME, version: VERSION }, { logger: {} });
   let transport: StdioClientTransport | StreamableHTTPClientTransport | undefined;
   let stderrTail = "";
+  let stderrCut = false;
   let probeFailed = false;
   try {
     if (server.transport === "stdio") {
@@ -918,7 +1005,9 @@ async function probeServer(
         maxBufferSize: 1024 * 1024,
       });
       transport.stderr?.on("data", (chunk: Buffer) => {
-        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4096);
+        const all = stderrTail + chunk.toString("utf8");
+        if (all.length > 4096) stderrCut = true;
+        stderrTail = all.slice(-4096);
       });
     } else {
       const url = new URL(expandEnv(server.url as string, opts.env, opts.cwd));
@@ -955,12 +1044,26 @@ async function probeServer(
       transport = new StreamableHTTPClientTransport(url, { requestInit: { headers } });
     }
     try {
-      await withTimeout(client.connect(transport), opts.timeoutMs);
+      await withTimeout(client.connect(transport), opts.timeoutMs, opts.signal);
     } catch (err) {
       probeFailed = true;
+      if (opts.signal?.aborted) {
+        checks.push({ server: server.name, label: "MCP initialization", status: "skip" });
+        checks.push({ server: server.name, label: "Tools listed", status: "skip" });
+        return;
+      }
       const isTimeout = err instanceof Error && err.message === "__timeout__";
       const status = httpStatusOf(err);
-      const stderrDetail = sanitizeControl(stderrTail).trim().split("\n").slice(-2).join(" ");
+      // When the 4 KiB cap cut the output, its first line may start in the
+      // middle of a secret, which no exact match would catch: drop that line.
+      // Redact before picking lines so multi-line secrets still match.
+      const cut = stderrTail.indexOf("\n");
+      const stderrText = !stderrCut ? stderrTail : cut < 0 ? "" : stderrTail.slice(cut + 1);
+      const stderrDetail = stderrText
+        ? redactSecrets(stderrText, opts.secrets).trim().split("\n").slice(-2).join(" ")
+        : stderrCut
+          ? "(stderr omitted: one line longer than 4 KiB)"
+          : "";
       // A remote server's error body is untrusted content (HTML pages,
       // arbitrary text): only the HTTP status is reported unless --verbose.
       const remote = server.transport !== "stdio";
@@ -994,10 +1097,14 @@ async function probeServer(
       return;
     }
     try {
-      const { tools } = await withTimeout(client.listTools(), opts.timeoutMs);
+      const { tools } = await withTimeout(client.listTools(), opts.timeoutMs, opts.signal);
       checks.push({ server: server.name, label: `Tools listed (${tools.length})`, status: "pass" });
     } catch (err) {
       probeFailed = true;
+      if (opts.signal?.aborted) {
+        checks.push({ server: server.name, label: "Tools listed", status: "skip" });
+        return;
+      }
       const status = httpStatusOf(err);
       findings.push(
         finding(
@@ -1177,17 +1284,7 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
     status: parsed.findings.length === 0 ? "pass" : "fail",
   });
   for (const server of parsed.servers) {
-    for (const v of Object.values(server.env)) secrets.add(expandEnv(v, env, cwd));
-    for (const v of Object.values(server.headers)) secrets.add(expandEnv(v, env, cwd));
-    if (server.url) {
-      try {
-        const u = new URL(expandEnv(server.url, env, cwd));
-        if (u.password) secrets.add(decodeURIComponent(u.password));
-        if (u.username) secrets.add(decodeURIComponent(u.username));
-      } catch {
-        // invalid URL is reported in the per-server checks below
-      }
-    }
+    collectSecrets(server, env, cwd, secrets);
   }
   enabledServers = parsed.servers.filter((s) => !s.disabled).length;
   if (connection === "not-authorized" && enabledServers > 0) {
@@ -1285,7 +1382,7 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
       checks.push({ server: server.name, label: "Tools listed", status: "skip" });
       continue;
     }
-    if (!staticOk || destinationBlocked || connection !== "authorized") {
+    if (!staticOk || destinationBlocked || connection !== "authorized" || options.signal?.aborted) {
       checks.push({ server: server.name, label: "MCP initialization", status: "skip" });
       checks.push({ server: server.name, label: "Tools listed", status: "skip" });
       continue;
@@ -1300,11 +1397,16 @@ export async function checkConfig(options: CheckOptions = {}): Promise<CheckResu
         secrets,
         verbose: options.verbose ?? false,
         ...(options.resolveHost ? { resolveHost: options.resolveHost } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
       },
       checks,
       findings,
     );
   }
+  if (options.signal?.aborted)
+    notes.push(
+      "The check was interrupted: connectivity was not verified for the remaining servers.",
+    );
   if (options.strict) for (const f of findings) if (f.severity === "warning") f.severity = "error";
   return finish(
     parsed.format,

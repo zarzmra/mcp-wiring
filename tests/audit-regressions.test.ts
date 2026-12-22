@@ -642,3 +642,57 @@ describe("examples (audit: valid-config needed network via npx)", () => {
     expect(text).not.toContain("npx");
   });
 });
+
+describe("signals (audit: an interrupted CLI orphaned the probed server)", () => {
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const waitFor = async (condition: () => boolean) => {
+    const end = Date.now() + 8000;
+    while (!condition() && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+    return condition();
+  };
+  // Windows has no catchable SIGTERM: process.kill() ends the CLI at once.
+  // The abort path itself is covered on every platform in
+  // security-regressions.test.ts.
+  it.skipIf(process.platform === "win32").each([
+    ["SIGTERM", 143],
+    ["SIGINT", 130],
+  ] as const)(
+    "%s exits with %i and stops the whole server tree",
+    async (signal, code) => {
+      const dir = await mkdtemp(path.join(tmpdir(), "mcp-wiring-signal-"));
+      const pidFile = path.join(dir, "pid");
+      await writeFile(
+        path.join(dir, "c.json"),
+        JSON.stringify({
+          mcpServers: { a: { command: node, args: [fake, "spawn-hang", pidFile] } },
+        }),
+      );
+      const child = spawn(node, [binEntry, "check", "--config", "c.json", "--timeout", "60000"], {
+        cwd: dir,
+        stdio: "ignore",
+      });
+      const exit = new Promise<number | null>((resolve) => child.on("exit", (c) => resolve(c)));
+      const pidWritten = async () => {
+        for (let i = 0; i < 320; i++) {
+          const text = await readFile(pidFile, "utf8").catch(() => "");
+          if (text) return Number(text);
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return 0;
+      };
+      const pid = await pidWritten();
+      expect(pid).toBeGreaterThan(0);
+      child.kill(signal);
+      expect(await exit).toBe(code);
+      expect(await waitFor(() => !alive(pid))).toBe(true);
+    },
+    30_000,
+  );
+});
