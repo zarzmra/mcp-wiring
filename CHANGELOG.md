@@ -16,8 +16,15 @@ All notable changes to this project will be documented in this file.
 - A secret cut in half by the 4 KiB stderr cap no longer leaks its second half.
 - SIGINT, SIGTERM and SIGHUP stop the server being probed, with its whole
   process tree, before the CLI exits (130, 143, 129). It used to be orphaned.
-- IPv4-compatible IPv6 addresses (`::a.b.c.d`) are classified by the IPv4
-  address they embed.
+- IPv6 destinations follow an explicit policy: only `2000::/3` minus its
+  special-purpose blocks is public. Newly blocked: `fec0::/10`, `::/96`,
+  `2001:2::/48` and the rest of `2001::/23` without a globally reachable entry,
+  `3fff::/20`, `5f00::/16`, `100:0:0:1::/64` and all unassigned ranges.
+- Secrets are also redacted when echoed URL-encoded, JSON-escaped or in base64,
+  when a character is split between two stderr chunks, and when the password
+  of a `Basic` header appears decoded.
+- Processes that a server started and left running after a successful probe are
+  terminated (Linux and macOS).
 
 ### Added
 

@@ -27,7 +27,10 @@
   wrapper processes (npx) and grandchildren holding the stdio pipes do not
   outlive the probe; cleanup time is bounded well under a second.
 - SIGINT, SIGTERM and SIGHUP stop the server being probed and its process tree
-  before the CLI exits. SIGKILL cannot be handled, and on Windows only Ctrl+C
+  before the CLI exits. After a successful probe, processes the server started
+  and left behind are terminated too. Not covered: children of a server that
+  crashed before the probe ended and, on Windows, children that outlive a
+  server that exited by itself. SIGKILL cannot be handled, and on Windows only Ctrl+C
   is: a server can outlive a CLI that was killed that way.
 - stderr is capped to a 4 KiB tail; when the cap cuts a line, that line is
   dropped, because it could start in the middle of a secret. Terminal and JSON output are redacted:
@@ -38,17 +41,28 @@
   `command` or `url` and the value after a credential flag. Only missing
   variable names are reported. Known limits: values shorter than 4 characters
   are not matched, and a secret written as a plain positional argument or
-  transformed by the server (encoded, split) cannot be recognized. Review
+  transformed by the server in other ways than URL encoding, JSON escaping or
+  base64 of the whole value cannot be recognized. Review
   output before sharing it.
 - SDK diagnostics are discarded, so nothing contaminates stdout; with
   `--format json`, stdout is exactly one JSON document.
 - HTTP probing only uses URLs from the configuration. Private/local
   destinations are blocked unless `--allow-local` is passed: loopback,
   RFC 1918, link-local including the cloud metadata address
-  169.254.169.254, CGNAT 100.64.0.0/10, IPv6 unique-local/link-local,
-  IPv4-mapped/NAT64/6to4 embeddings of private addresses, and the local
+  169.254.169.254, CGNAT 100.64.0.0/10, every non-public IPv6 address (next
+  item), and the local
   names `localhost`, `*.localhost`, `*.local`, `*.internal`. Ordinary
   hostnames are not classified by name prefix. This is not a port scanner.
+- IPv6 policy: an address is public only inside `2000::/3`, the one block IANA
+  assigns global unicast addresses from, and only outside its special-purpose
+  blocks (`2001::/23` except the globally reachable entries, `2001:db8::/32`,
+  `3fff::/20`). Everything else is blocked, including deprecated ranges such as
+  `fec0::/10` (site-local) and ranges nobody has assigned. IPv4-mapped, NAT64
+  (`64:ff9b::/96`) and 6to4 (`2002::/16`) addresses are classified by the IPv4
+  address they embed. ORCHIDv2 (`2001:20::/28`) stays blocked although IANA
+  lists it as globally reachable: its addresses are identifiers, not
+  destinations. Sources: IANA IPv6 Address Space and IPv6 Special-Purpose
+  Address registries, checked on 2026-12-21.
 - Hostnames are also resolved before connecting and blocked if any returned
   address is private. The check fails closed: an empty DNS answer, an answer
   that is not a valid IP address, or a resolution error all block the probe.

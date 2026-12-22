@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { execFile } from "node:child_process";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { StringDecoder } from "node:string_decoder";
 import path from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
@@ -324,6 +325,17 @@ function collectSecrets(
     if (!value) return;
     const clean = sanitizeControl(value);
     secrets.add(clean);
+    // The forms a server's own log or a URL in an error message would show.
+    if (clean.length >= 4) {
+      secrets.add(JSON.stringify(clean).slice(1, -1));
+      const base64 = Buffer.from(value).toString("base64");
+      secrets.add(base64).add(base64.replace(/=+$/, ""));
+      try {
+        secrets.add(encodeURIComponent(clean));
+      } catch {
+        // a lone surrogate has no URL form
+      }
+    }
     const lines = clean.split("\n");
     if (lines.length > 1)
       for (const line of lines) if (line.trim().length >= 8) secrets.add(line.trim());
@@ -332,7 +344,13 @@ function collectSecrets(
   for (const v of Object.values(server.headers)) {
     const value = expandEnv(v, env, cwd);
     add(value);
-    add(/^[A-Za-z][\w-]*\s+(\S{8,})$/.exec(value.trim())?.[1]);
+    const credential = /^([A-Za-z][\w-]*)\s+(\S{8,})$/.exec(value.trim());
+    add(credential?.[2]);
+    if (credential?.[1]?.toLowerCase() === "basic") {
+      const decoded = Buffer.from(credential[2] as string, "base64").toString("utf8");
+      add(decoded);
+      add(decoded.slice(decoded.indexOf(":") + 1));
+    }
   }
   for (const v of [server.command ?? "", server.url ?? "", ...server.args])
     for (const ref of envRefs(v))
@@ -347,6 +365,11 @@ function collectSecrets(
       const u = new URL(expandEnv(server.url, env, cwd));
       for (const [name, value] of u.searchParams)
         if (SENSITIVE_NAME.test(name) || /^key$/i.test(name)) add(value);
+      // The same values as written, before percent-decoding.
+      for (const pair of u.search.slice(1).split("&")) {
+        const [name, raw] = [pair.split("=")[0] ?? "", pair.slice(pair.indexOf("=") + 1)];
+        if (pair.includes("=") && (SENSITIVE_NAME.test(name) || /^key$/i.test(name))) add(raw);
+      }
       for (const part of [u.password, u.username]) {
         add(part);
         add(decodeURIComponent(part));
@@ -733,25 +756,39 @@ function embeddedIpv4(groups: number[], at: number): [number, number, number, nu
   const lo = groups[at + 1] as number;
   return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
 }
+/**
+ * Policy: an IPv6 address is public only inside 2000::/3, the one block IANA
+ * assigns global unicast addresses from, and only when it is not in a
+ * special-purpose block there. Everything else is not public, including
+ * deprecated ranges (fec0::/10 site-local, ::/96 IPv4-compatible) and ranges
+ * nobody has assigned, so a range that is given a local meaning later is
+ * already blocked. Two prefixes outside 2000::/3 lead to IPv4 destinations
+ * and are classified by the address they embed.
+ * https://www.iana.org/assignments/ipv6-address-space
+ * https://www.iana.org/assignments/iana-ipv6-special-registry
+ */
 function isPrivateIpv6(groups: number[]): boolean {
   const g = groups;
   const is = (...prefix: number[]) => prefix.every((v, i) => g[i] === v);
-  if (g.every((v) => v === 0)) return true; // :: unspecified
-  if (is(0, 0, 0, 0, 0, 0, 0, 1)) return true; // ::1 loopback
-  if (is(0, 0, 0, 0, 0, 0)) return isPrivateIpv4(embeddedIpv4(g, 6)); // IPv4-compatible (deprecated)
-  // IPv4-mapped / NAT64 / 6to4: classify by the embedded IPv4 address.
-  if (is(0, 0, 0, 0, 0, 0xffff)) return isPrivateIpv4(embeddedIpv4(g, 6));
-  if (is(0x64, 0xff9b, 0, 0, 0, 0)) return isPrivateIpv4(embeddedIpv4(g, 6));
-  if (is(0x64, 0xff9b, 0x1)) return true; // local-use NAT64 64:ff9b:1::/48
-  if ((g[0] as number) === 0x2002) return isPrivateIpv4(embeddedIpv4(g, 1)); // 6to4
-  if ((g[0] as number) === 0x2001 && (g[1] as number) === 0x0000) return true; // Teredo
-  if ((g[0] as number) === 0x2001 && (g[1] as number) === 0x0db8) return true; // documentation
-  if ((g[0] as number) === 0x2001 && ((g[1] as number) & 0xfff0) === 0x0010) return true; // ORCHID
-  if ((g[0] as number) === 0x2001 && ((g[1] as number) & 0xfff0) === 0x0020) return true; // ORCHIDv2
-  if (is(0x0100, 0, 0, 0)) return true; // 100::/64 discard
-  if (((g[0] as number) & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
-  if (((g[0] as number) & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if (((g[0] as number) & 0xff00) === 0xff00) return true; // multicast
+  const g0 = g[0] as number;
+  const g1 = g[1] as number;
+  if (is(0, 0, 0, 0, 0, 0xffff)) return isPrivateIpv4(embeddedIpv4(g, 6)); // IPv4-mapped
+  if (is(0x64, 0xff9b, 0, 0, 0, 0)) return isPrivateIpv4(embeddedIpv4(g, 6)); // NAT64
+  if ((g0 & 0xe000) !== 0x2000) return true; // outside 2000::/3
+  if (g0 === 0x2002) return isPrivateIpv4(embeddedIpv4(g, 1)); // 6to4
+  if (g0 === 0x2001 && g1 < 0x0200) {
+    // 2001::/23 is not globally reachable except for these entries. ORCHIDv2
+    // (2001:20::/28) is left out on purpose: its addresses are identifiers,
+    // nothing can be reached at them. So is Teredo (2001::/32).
+    return !(
+      (is(0x2001, 1, 0, 0, 0, 0, 0) && [1, 2, 3].includes(g[7] as number)) || // anycast services
+      g1 === 0x0003 || // AMT
+      is(0x2001, 4, 0x0112) || // AS112
+      (g1 & 0xfff0) === 0x0030 // drone remote ID
+    );
+  }
+  if (is(0x2001, 0x0db8)) return true; // documentation
+  if (g0 === 0x3fff && g1 < 0x1000) return true; // 3fff::/20 documentation
   return false;
 }
 /**
@@ -923,7 +960,7 @@ async function descendantPids(root: number): Promise<number[]> {
  * capped well under a second so cleanup cannot stretch the probe timeout
  * by the SDK transport's multi-second close waits.
  */
-async function killProcessTree(root: number): Promise<void> {
+async function killProcessTree(root: number, known: number[] = []): Promise<void> {
   if (process.platform === "win32") {
     await bounded(
       new Promise<void>((resolve) => {
@@ -933,7 +970,7 @@ async function killProcessTree(root: number): Promise<void> {
     );
     return;
   }
-  const targets = [...(await descendantPids(root)), root];
+  const targets = [...new Set([...known, ...(await descendantPids(root)), root])].filter(pidAlive);
   for (const pid of targets) {
     try {
       process.kill(pid, "SIGTERM");
@@ -990,6 +1027,8 @@ async function probeServer(
   let transport: StdioClientTransport | StreamableHTTPClientTransport | undefined;
   let stderrTail = "";
   let stderrCut = false;
+  // Keeps a character whole when its bytes arrive in two chunks.
+  const decoder = new StringDecoder("utf8");
   let probeFailed = false;
   try {
     if (server.transport === "stdio") {
@@ -1005,7 +1044,7 @@ async function probeServer(
         maxBufferSize: 1024 * 1024,
       });
       transport.stderr?.on("data", (chunk: Buffer) => {
-        const all = stderrTail + chunk.toString("utf8");
+        const all = stderrTail + decoder.write(chunk);
         if (all.length > 4096) stderrCut = true;
         stderrTail = all.slice(-4096);
       });
@@ -1124,9 +1163,12 @@ async function probeServer(
       await bounded(client.close(), 300);
       await bounded(transport?.close() ?? Promise.resolve(), 300);
     } else {
+      // List what the server started before closing it: once the server
+      // exits, its children are adopted by init and cannot be found anymore.
+      const started = pid === null ? [] : await descendantPids(pid);
       await bounded(client.close(), 500);
       await bounded(transport?.close() ?? Promise.resolve(), 500);
-      if (pid !== null && pidAlive(pid)) await killProcessTree(pid);
+      if (pid !== null && [pid, ...started].some(pidAlive)) await killProcessTree(pid, started);
     }
   }
 }

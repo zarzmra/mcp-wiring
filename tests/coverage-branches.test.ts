@@ -376,9 +376,15 @@ describe("isPrivateHost IPv6 ranges and malformed input", () => {
       "64:ff9b::808:808", // NAT64 -> 8.8.8.8
       "2002:808:808::", // 6to4 -> 8.8.8.8
       "::ffff:8.8.8.8",
-      "fec0::1",
     ])
       expect(isPrivateHost(h), h).toBe(false);
+  });
+
+  // This suite used to list fec0::1 as public. IANA registers fec0::/10 as
+  // "Reserved by IETF" (formerly site-local, RFC 3879), not as global unicast,
+  // so no public server can be there. Full policy: security-regressions.test.ts.
+  it("fec0::/10 is not a public range", () => {
+    expect(isPrivateHost("fec0::1")).toBe(true);
   });
 
   it("malformed IPv6 fails closed", () => {
