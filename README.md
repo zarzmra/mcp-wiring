@@ -160,16 +160,16 @@ TOCTOU limit. See `docs/SECURITY.md`.
 
 ## Supported environments
 
-Node.js 24+. The release CI gate verifies Ubuntu and Windows. Each job runs the
-frozen-lockfile install, full check, and coverage suite, then packs the package
-with `npm pack`, installs the tarball into a clean project outside the
-repository (with the repository's `dist/` moved away), and runs the installed
-CLI through `npx` and its bin shim (`--version`, `--help`, invalid command and
-option exit codes). macOS is not included in the current release gate and has
-not been validated for this release; compatibility should not be inferred.
-`--allow-local` disables the private-destination protection entirely — only use
-it for destinations you control. mcp-wiring is not a sandbox against a
-malicious configuration (see the DNS TOCTOU limit in `docs/SECURITY.md`).
+Node.js 24+. The release CI matrix verifies Ubuntu and Windows with Node.js 24;
+macOS is not included in the release gate and has not been validated; each job runs the frozen-lockfile install, full
+check, and coverage suite, then packs the package with `npm pack`, installs
+the tarball into a clean project outside the repository (with the repository's
+`dist/` moved away) and runs the installed CLI through `npx` and its bin shim
+(`--version`, `--help`, invalid command and option exit codes). `--allow-local`
+disables the private-destination protection entirely — only use it for
+destinations you control. mcp-wiring is not a sandbox against a malicious
+configuration (see the DNS TOCTOU limit in `docs/SECURITY.md`).
+
 ## Limitations
 
 - JSON only; JSONC comments/trailing commas are reported as invalid JSON.
