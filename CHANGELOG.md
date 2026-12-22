@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1] - not published yet
+
+### Changed
+
+- `bin` points to a dedicated entry file, `bin/mcp-wiring.js`, that calls the
+  exported `main()` instead of relying on `dist/cli.js` detecting that it is
+  the process entry point through npm's symlink or shim.
+
+### Fixed
+
+- CI: README formatting, and an ESLint `no-undef` error in
+  `bin/mcp-wiring.js` that the formatting failure was hiding.
+- README states the version that is actually published on npm.
+
+### CI
+
+- The packaged-install smoke test also runs the tarball through
+  `npx --package` from a directory without a local install.
+
+## [0.1.0] - 2026-12-21
+
+First version published to npm.
+
 ### CI
 
 - Each job now packs the package, installs the tarball into a clean project
