@@ -48,19 +48,7 @@ npx --yes @zarzmra/mcp-wiring explain MCP005
 
 ### Published version
 
-| Where                 | Version                                    |
-| --------------------- | ------------------------------------------ |
-| npm (`latest`)        | `0.1.0`, published 2026-12-21              |
-| `package.json` (main) | `0.1.1`, not published to npm at this time |
-
-Check the registry for the current value: `npm view @zarzmra/mcp-wiring version`.
-
-`0.1.0` has every command and option documented here. `0.1.1` declares a
-dedicated executable file (`bin/mcp-wiring.js`), closes several gaps in secret
-redaction, and stops the probed server when the CLI is interrupted; see
-`CHANGELOG.md`.
-
-Package page: [@zarzmra/mcp-wiring](https://www.npmjs.com/package/@zarzmra/mcp-wiring).
+Check the latest release with `npm view @zarzmra/mcp-wiring version`. Changes are listed in CHANGELOG.md.
 
 ## Quick start
 
