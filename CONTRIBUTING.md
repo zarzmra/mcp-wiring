@@ -1,32 +1,37 @@
 # Contributing to mcp-wiring
 
-## Requirements
+Thank you for improving MCP diagnostics.
 
-- Node.js 24 or newer
-- pnpm 12.30.1 (see `packageManager` in package.json)
+## Before you start
 
-## Setup
+1. Read [CLA.md](CLA.md). Every pull request must include this sentence:
 
-Fork and clone the repository, then:
+   > I have read CLA.md and I agree to it.
 
-```sh
-pnpm install --frozen-lockfile
-pnpm check
+2. Open an issue for larger changes.
+
+## Development setup
+
+```bash
+git clone https://github.com/zarzmra/mcp-wiring.git
+cd mcp-wiring
+pnpm install
+pnpm test
+pnpm lint
 ```
 
-## Development commands
+Use Node.js 20+ and pnpm. One focused change per pull request.
 
-- `pnpm build` compiles TypeScript to `dist/`.
-- `pnpm test` runs the Vitest suite.
-- `pnpm coverage` runs tests with coverage.
-- `pnpm lint` and `pnpm format:check` enforce style (2 spaces, semicolons, double quotes).
+## Architecture guidelines
 
-## Pull requests
+- Keep protocol checks pure and testable.
+- No secrets hardcoded. Configuration via flags, env or config files only.
+- Separate transport concerns (stdio / SSE / HTTP) from diagnosis logic.
+- New checks should be small modules with clear pass/fail contracts.
 
-Keep changes focused, add tests for behavior changes, and make sure `pnpm check` passes.
-Use conventional commit prefixes (`feat:`, `fix:`, `docs:`, `test:`, `chore:`).
+## Pull request checklist
 
-## Reporting bugs
-
-Open an issue with the command you ran, expected and actual output, Node.js version,
-and operating system. Remove tokens, passwords, and other secrets from logs first.
+- [ ] CLA sentence in the PR body
+- [ ] Tests and lint pass
+- [ ] No secrets introduced
+- [ ] Docs updated when behavior changes

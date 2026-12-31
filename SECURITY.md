@@ -2,14 +2,20 @@
 
 ## Reporting a vulnerability
 
-Report vulnerabilities privately through GitHub Security Advisories
-("Report a vulnerability" in the repository Security tab). Do not open a public
-issue with exploit details, tokens, passwords, or private configuration.
+Use GitHub private vulnerability reporting. Do not open public issues for security problems.
 
-Include the affected version, reproduction steps with fictional data, and impact.
+## In scope
 
-## Scope and limitations
+- Command injection through MCP server configuration parsing
+- Exposure of secrets present in MCP config files
+- Path traversal while reading local MCP configs
 
-mcp-wiring is a local developer tool. It is not a certified security product and does
-not guarantee detection of every problem. It never transmits your configuration
-or code to external services.
+## Out of scope
+
+- Running against untrusted MCP servers (network and process isolation is the caller's responsibility)
+
+## Supported versions
+
+Latest release only.
+
+Maintained by zarzmra.

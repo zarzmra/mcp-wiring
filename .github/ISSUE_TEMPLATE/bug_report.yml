@@ -1,49 +1,25 @@
 name: Bug report
-description: Something mcp-wiring did wrong or reported incorrectly.
-labels: [bug]
+description: Something in mcp-wiring does not work as expected
+labels:
+  - bug
 body:
-  - type: markdown
-    attributes:
-      value: |
-        Use fictional data only. Never paste real tokens, passwords or private
-        configuration. Security problems go to a private advisory instead (see SECURITY.md).
   - type: input
     id: version
     attributes:
       label: Version
-      description: Output of `mcp-wiring --version`
-    validations:
-      required: true
-  - type: input
-    id: environment
-    attributes:
-      label: Environment
-      description: Operating system, Node.js version (`node --version`), how you installed it (npm, npx, source)
     validations:
       required: true
   - type: textarea
-    id: command
+    id: steps
     attributes:
-      label: Command and exit code
-      description: The exact command you ran and its exit code (`echo $?`).
-      render: shell
-    validations:
-      required: true
-  - type: textarea
-    id: actual
-    attributes:
-      label: What happened
-      description: Output (terminal or `--format json`), with secrets removed.
+      label: Steps to reproduce
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: What you expected
-    validations:
-      required: true
+      label: Expected behavior
   - type: textarea
-    id: reproduce
+    id: actual
     attributes:
-      label: Minimal reproduction
-      description: Smallest fictional configuration or repository layout that shows the problem.
+      label: Actual behavior
